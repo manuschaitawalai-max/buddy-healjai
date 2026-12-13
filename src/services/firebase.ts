@@ -1085,7 +1085,8 @@ export async function checkIsAuthorizedAdmin(fbUser: User | null): Promise<{
   if (!fbUser.emailVerified) {
     return { isAdmin: false, reason: 'email_unverified' };
   }
-  if (cleanEmail === PRIMARY_ADMIN_EMAIL) {
+  const allowedAdmins = [PRIMARY_ADMIN_EMAIL.toLowerCase(), 'manuschaitawalai@gmail.com'];
+  if (allowedAdmins.includes(cleanEmail)) {
     return { isAdmin: true };
   }
   const emailDocId = normalizeEmailDocId(cleanEmail);

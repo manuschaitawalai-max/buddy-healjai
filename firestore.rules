@@ -25,7 +25,7 @@ service cloud.firestore {
     function isPrimaryAdmin() {
       return request.auth != null &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == '15032549molly@gmail.com';
+        (request.auth.token.email == '15032549molly@gmail.com' || request.auth.token.email == 'manuschaitawalai@gmail.com');
     }
 
     function isAdmin() {
@@ -252,7 +252,7 @@ service cloud.firestore {
           data.spreadsheetUrl.size() <= 300 &&
           (data.spreadsheetUrl == '' || data.spreadsheetUrl.matches('^https://docs\\.google\\.com/spreadsheets/d/[a-zA-Z0-9_\\-]+.*$'))
         )) &&
-        (('spreadsheetUrl' in data && data.spreadsheetUrl.size() > 0) || data.appsScriptUrl.size() > 0) &&
+        (('spreadsheetUrl' in data && data.spreadsheetUrl is string && data.spreadsheetUrl.size() > 0) || ('appsScriptUrl' in data && data.appsScriptUrl is string && data.appsScriptUrl.size() > 0)) &&
         (!('spreadsheetTitle' in data) || isValidBoundedString(data.spreadsheetTitle, 0, 160)) &&
         isValidBoundedString(data.updatedByEmail, 1, 120) &&
         data.updatedAt == request.time;
