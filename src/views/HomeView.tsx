@@ -83,7 +83,27 @@ export function HomeView({ state, onNavigate, onOpenAuth, onAddPoints }: HomeVie
         </svg>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center relative z-10 min-w-0">
-          <div className="md:col-span-7 space-y-4 text-center md:text-left min-w-0">
+          <div className="md:col-span-5 flex flex-col items-center justify-center min-w-0 order-1 md:order-1">
+            <button
+              key={wiggleKey}
+              type="button"
+              onClick={handleBuddyTap}
+              className={`group relative focus:outline-none cursor-pointer p-2 flex flex-col items-center justify-center mx-auto ${wiggleKey > 0 ? 'animate-wiggle' : ''}`}
+              aria-label="แตะน้องบัดดี้เพื่อรับกำลังใจ"
+            >
+              <div className="w-48 h-48 sm:w-60 sm:h-60 lg:w-64 lg:h-64 rounded-full bg-white/75 border-4 border-white shadow-soft flex items-center justify-center animate-float p-2">
+                <HeroNurseCloudSvg expression={buddyExpr} className="w-full h-full" />
+              </div>
+              <span className="mt-2 inline-block bg-white/95 text-xs font-display font-medium text-pink-600 px-3 py-1 rounded-full shadow-sm border border-pink-100 group-hover:bg-pink-50 transition">
+                👆 แตะตัวน้องบัดดี้สิ!
+              </span>
+            </button>
+            <div className="mt-2 bg-white px-4 py-2.5 rounded-2xl shadow-card border border-sky-100 text-center max-w-xs w-full">
+              <p className="text-xs sm:text-sm font-display text-ink">{buddyText}</p>
+            </div>
+          </div>
+
+          <div className="md:col-span-7 space-y-4 text-left min-w-0 order-2 md:order-2">
             <div className="inline-flex items-center gap-2 bg-white/85 backdrop-blur-sm px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-display font-medium text-sky-700 shadow-sm max-w-full">
               <span className="shrink-0">🩺</span>
               <span className="truncate">{getTimeGreeting()}</span>
@@ -120,7 +140,7 @@ export function HomeView({ state, onNavigate, onOpenAuth, onAddPoints }: HomeVie
               </div>
             </div>
 
-            <div className="pt-1 flex flex-col sm:flex-row flex-wrap items-center gap-2.5 justify-center md:justify-start">
+            <div className="pt-1 flex flex-col sm:flex-row flex-wrap items-center gap-2.5 justify-start">
               <button
                 type="button"
                 onClick={() => onNavigate('assessment')}
@@ -166,26 +186,6 @@ export function HomeView({ state, onNavigate, onOpenAuth, onAddPoints }: HomeVie
                 </p>
               </div>
             )}
-          </div>
-
-          <div className="md:col-span-5 flex flex-col items-center justify-center min-w-0">
-            <button
-              key={wiggleKey}
-              type="button"
-              onClick={handleBuddyTap}
-              className={`group relative focus:outline-none cursor-pointer p-2 flex flex-col items-center justify-center mx-auto ${wiggleKey > 0 ? 'animate-wiggle' : ''}`}
-              aria-label="แตะน้องบัดดี้เพื่อรับกำลังใจ"
-            >
-              <div className="w-48 h-48 sm:w-60 sm:h-60 lg:w-64 lg:h-64 rounded-full bg-white/75 border-4 border-white shadow-soft flex items-center justify-center animate-float p-2">
-                <HeroNurseCloudSvg expression={buddyExpr} className="w-full h-full" />
-              </div>
-              <span className="mt-2 inline-block bg-white/95 text-xs font-display font-medium text-pink-600 px-3 py-1 rounded-full shadow-sm border border-pink-100 group-hover:bg-pink-50 transition">
-                👆 แตะตัวน้องบัดดี้สิ!
-              </span>
-            </button>
-            <div className="mt-2 bg-white px-4 py-2.5 rounded-2xl shadow-card border border-sky-100 text-center max-w-xs w-full">
-              <p className="text-xs sm:text-sm font-display text-ink">{buddyText}</p>
-            </div>
           </div>
         </div>
       </div>

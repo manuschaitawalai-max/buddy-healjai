@@ -1,1302 +1,1368 @@
 import {
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  type User,
-} from 'firebase/auth';
-import {
-  appStateToExportRecord,
-  auth,
-  isCurrentUserAdmin,
-  loadAdminSheetConfigFromCloud,
-  type UserExportRecord,
+  clearWorkspaceSheetsAccessToken,
+  loadPublicAnalyticsConfig,
+  markAnonStatsEventsSynced,
+  recordAnonStatsEventToCloud,
+  type AnonStatsEventRecord,
 } from './firebase';
-import type { AppState } from '../types/app';
-import { formatThaiDateTime } from '../utils/helpers';
-import { evaluatePrePostFollowUp, STRESS_TIER_META } from '../utils/stressSegmentation';
 
-export const GOOGLE_SHEETS_SCOPES = [
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/drive.file',
-] as const;
-
-const sheetsProvider = new GoogleAuthProvider();
-GOOGLE_SHEETS_SCOPES.forEach((scope) => {
-  sheetsProvider.addScope(scope);
-});
-sheetsProvider.setCustomParameters({ prompt: 'select_account' });
-
-// Strictly in-memory token caching per workspace-integration rules (never persisted to localStorage/sessionStorage)
-let cachedAccessToken: string | null = null;
-let cachedGoogleEmail: string | null = null;
-let isSigningInSheets = false;
-
-export function initGoogleSheetsAuthListener(
-  onTokenStateChange: (info: { hasToken: boolean; email: string | null }) => void
-): () => void {
-  return onAuthStateChanged(auth, (user: User | null) => {
-    const hasGoogleProvider = Boolean(
-      user?.providerData?.some((pd) => pd.providerId === 'google.com')
-    );
-    if (!user || !hasGoogleProvider) {
-      if (!isSigningInSheets) {
-        cachedAccessToken = null;
-        cachedGoogleEmail = null;
-      }
-      onTokenStateChange({ hasToken: false, email: null });
-      return;
-    }
-
-    if (cachedAccessToken) {
-      cachedGoogleEmail = user.email || cachedGoogleEmail;
-      onTokenStateChange({ hasToken: true, email: cachedGoogleEmail });
-    } else {
-      onTokenStateChange({ hasToken: false, email: user.email || null });
-    }
-  });
+export interface LiveTrendPoint {
+  periodKey: string;
+  totalVisits: number;
+  uniqueVisitors: number;
+  newUsers: number;
+  returningUsers: number;
+  activitiesCount: number;
+  challenge21Completions: number;
+  gamesPlayed: number;
+  updatedAt: string;
 }
 
-export async function signInForGoogleSheets(): Promise<{
-  user: User;
-  accessToken: string;
-}> {
-  try {
-    isSigningInSheets = true;
-    const result = await signInWithPopup(auth, sheetsProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('ไม่สามารถรับสิทธิ์เชื่อมต่อ Google Sheets ได้ กรุณาลองใหม่อีกครั้ง');
-    }
-    cachedAccessToken = credential.accessToken;
-    cachedGoogleEmail = result.user.email || null;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningInSheets = false;
-  }
+export interface LiveGameStat {
+  gameKey: string;
+  gameName: string;
+  category: string;
+  playCount: number;
+  lastPlayedDate: string;
 }
 
-export function getSheetsAccessToken(): string | null {
-  return cachedAccessToken;
+export interface LiveActivityCategoryStat {
+  category: string;
+  count: number;
 }
 
-export function getSheetsGoogleEmail(): string | null {
-  return cachedGoogleEmail;
+export interface LiveVisitorRow {
+  dateKey: string;
+  timeTh: string;
+  pagePath: string;
+  deviceType: string;
+  browserType: string;
 }
 
-export function clearSheetsAccessToken(): void {
-  cachedAccessToken = null;
-  cachedGoogleEmail = null;
-}
-
-export function extractSpreadsheetId(input: string): string | null {
-  const trimmed = input.trim();
-  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]{10,120})/);
-  if (urlMatch?.[1]) return urlMatch[1];
-  if (/^[a-zA-Z0-9-_]{10,120}$/.test(trimmed)) return trimmed;
-  return null;
-}
-
-export function isSafeGoogleSheetsUrl(url: string): boolean {
-  return /^https:\/\/docs\.google\.com\/spreadsheets\/d\/[a-zA-Z0-9-_]{10,120}/.test(url);
-}
-
-const SHEET_TABS = [
-  'ภาพรวมสถิติระบบ',
-  'รายชื่อและสรุปรายบุคคล',
-  'ผลคัดกรอง Pre-Post รายครั้ง',
-  'แบบประเมินวิจัยและนวัตกรรม',
-  'บันทึกอารมณ์รายวัน',
-  'คำขอปรึกษาและผลUAT',
-] as const;
-
-type SheetCell = string | number | boolean;
-
-function formatDateOrDash(ms: number): string {
-  return ms > 0 ? formatThaiDateTime(ms) : '-';
-}
-
-function tierText(tier: '' | 'normal' | 'moderate' | 'high'): string {
-  if (!tier) return 'ยังไม่ประเมิน';
-  return STRESS_TIER_META[tier].thaiLabel;
-}
-
-export function buildSpreadsheetTables(users: UserExportRecord[]): {
-  tabName: (typeof SHEET_TABS)[number];
-  rows: SheetCell[][];
-}[] {
-  const nowStr = formatThaiDateTime(Date.now());
-  const totalUsers = users.length;
-  const pdpaCount = users.filter((u) => u.pdpaAccepted).length;
-  const preUsers = users.filter((u) => u.stressPre !== null);
-  const postUsers = users.filter((u) => u.stressPost !== null);
-  const pairedUsers = users.filter((u) => u.stressPre !== null && u.stressPost !== null);
-
-  const normalCount = users.filter((u) => u.lastStressTier === 'normal').length;
-  const moderateCount = users.filter((u) => u.lastStressTier === 'moderate').length;
-  const highCount = users.filter((u) => u.lastStressTier === 'high').length;
-  const unscreenedCount = totalUsers - normalCount - moderateCount - highCount;
-
-  const avgPre =
-    preUsers.length > 0
-      ? Number(
-          (preUsers.reduce((s, u) => s + (u.stressPre?.score || 0), 0) / preUsers.length).toFixed(2)
-        )
-      : 0;
-  const avgPost =
-    postUsers.length > 0
-      ? Number(
-          (postUsers.reduce((s, u) => s + (u.stressPost?.score || 0), 0) / postUsers.length).toFixed(2)
-        )
-      : 0;
-
-  const pairedPreAvg =
-    pairedUsers.length > 0
-      ? Number(
-          (pairedUsers.reduce((s, u) => s + (u.stressPre?.score || 0), 0) / pairedUsers.length).toFixed(2)
-        )
-      : 0;
-  const pairedPostAvg =
-    pairedUsers.length > 0
-      ? Number(
-          (pairedUsers.reduce((s, u) => s + (u.stressPost?.score || 0), 0) / pairedUsers.length).toFixed(2)
-        )
-      : 0;
-
-  const researchUsers = users.filter((u) => u.researchAssessment !== null);
-  const avgResearchTotal =
-    researchUsers.length > 0
-      ? Number(
-          (
-            researchUsers.reduce((s, u) => s + (u.researchAssessment?.total || 0), 0) /
-            researchUsers.length
-          ).toFixed(2)
-        )
-      : 0;
-
-  const a2PreUsers = users.filter((u) => u.assessment2Pre !== null);
-  const a2PostUsers = users.filter((u) => u.assessment2Post !== null);
-  const avgA2Pre =
-    a2PreUsers.length > 0
-      ? Number(
-          (a2PreUsers.reduce((s, u) => s + (u.assessment2Pre?.mean || 0), 0) / a2PreUsers.length).toFixed(2)
-        )
-      : 0;
-  const avgA2Post =
-    a2PostUsers.length > 0
-      ? Number(
-          (a2PostUsers.reduce((s, u) => s + (u.assessment2Post?.mean || 0), 0) / a2PostUsers.length).toFixed(2)
-        )
-      : 0;
-
-  const a3Users = users.filter((u) => u.assessment3 !== null);
-  const avgA3 =
-    a3Users.length > 0
-      ? Number((a3Users.reduce((s, u) => s + (u.assessment3?.mean || 0), 0) / a3Users.length).toFixed(2))
-      : 0;
-
-  const totalMoods = users.reduce((s, u) => s + u.moods.length, 0);
-  const totalReferrals = users.reduce((s, u) => s + u.referrals.length, 0);
-  const totalUat = users.reduce((s, u) => s + u.testFeedbacks.length, 0);
-  const weeklyQuestCompleteCount = users.filter((u) => u.weeklyQuestCount >= 3).length;
-  const certCount = users.filter((u) => u.unlockedCert).length;
-
-  // Tab 1: Overview Summary
-  const summaryRows: SheetCell[][] = [
-    ['หัวข้อสรุปภาพรวมสถิติระบบ Buddy Heal Jai & Mind Quest', 'ค่าที่บันทึกได้', 'หมายเหตุ'],
-    ['วันเวลาที่อัปเดตข้อมูลล่าสุด', nowStr, 'เวลาประเทศไทย'],
-    ['จำนวนผู้ใช้งานทั้งหมด (คน)', totalUsers, 'รวมข้อมูลจากฐานข้อมูลคลาวด์และผู้ใช้งานในระบบ'],
-    ['จำนวนผู้ยินยอม PDPA (คน)', pdpaCount, `${totalUsers ? Math.round((pdpaCount / totalUsers) * 100) : 0}% ของผู้ใช้ทั้งหมด`],
-    ['กลุ่มความเครียด: ระดับปกติ (คน)', normalCount, '0–13 คะแนน (T-PSS-10 เส้นทางป้องกันใจ)'],
-    ['กลุ่มความเครียด: ระดับปานกลาง (คน)', moderateCount, '14–26 คะแนน (T-PSS-10 ลดความตึงเครียดเฉพาะหน้า)'],
-    ['กลุ่มความเครียด: ระดับสูง / เสี่ยง (คน)', highCount, '27–40 คะแนน หรือ safety >= 1 (T-PSS-10 ส่งต่อผู้เชี่ยวชาญ)'],
-    ['กลุ่มที่ยังไม่ได้คัดกรอง (คน)', unscreenedCount, 'ยังไม่เคยทำ Pre-test'],
-    ['จำนวนผู้ทำ Pre-test ความเครียด (คน)', preUsers.length, `คะแนนเฉลี่ยรวม ${avgPre} / 40`],
-    ['จำนวนผู้ทำ Post-test ความเครียด (คน)', postUsers.length, `คะแนนเฉลี่ยรวม ${avgPost} / 40`],
-    ['ค่าเฉลี่ย Pre vs Post เฉพาะผู้ทำครบคู่ (คน)', pairedUsers.length, `Pre = ${pairedPreAvg} -> Post = ${pairedPostAvg} (ต่าง ${(pairedPostAvg - pairedPreAvg).toFixed(2)})`],
-    ['แบบประเมินวิจัย 5 ข้อ (คน)', researchUsers.length, `คะแนนรวมเฉลี่ย ${avgResearchTotal} / 25`],
-    ['แบบประเมินที่ 2 ก่อนใช้ (Pre Mean / 5)', a2PreUsers.length, `ค่าเฉลี่ย ${avgA2Pre}`],
-    ['แบบประเมินที่ 2 หลังใช้ (Post Mean / 5)', a2PostUsers.length, `ค่าเฉลี่ย ${avgA2Post}`],
-    ['แบบประเมินที่ 3 ความพึงพอใจ (Mean / 5)', a3Users.length, `ค่าเฉลี่ย ${avgA3}`],
-    ['ผู้ผ่าน Mind Quest รายสัปดาห์ครบ (3/3 สัปดาห์)', weeklyQuestCompleteCount, 'เล่น Mind Quest อย่างน้อยสัปดาห์ละ 1 ครั้ง ครบ 3 สัปดาห์'],
-    ['ผู้ทำภารกิจครบ 21 วัน + 3 สัปดาห์ (คน)', certCount, 'สำเร็จภารกิจครบเงื่อนไข 21 วันและ Mind Quest รายสัปดาห์'],
-    ['จำนวนบันทึกเช็กอินอารมณ์รวม (ครั้ง)', totalMoods, 'จากแท็บ บันทึกอารมณ์รายวัน'],
-    ['จำนวนคำขอปรึกษาผู้เชี่ยวชาญรวม (ครั้ง)', totalReferrals, 'ส่งต่อหน่วยให้คำปรึกษา / อาจารย์ที่ปรึกษา'],
-    ['จำนวนผลทดลองใช้งานจริง UAT (รายการ)', totalUat, 'จากผู้ทดลองใช้จริงและรายงานข้อผิดพลาด'],
-  ];
-
-  // Tab 2: Master Per-User Summary Table (Username and Gmail only)
-  const masterRows: SheetCell[][] = [
-    [
-      'ลำดับ',
-      'ชื่อผู้ใช้งาน (Username)',
-      'อีเมลผู้ใช้งาน (Gmail / Email)',
-      'ยินยอม PDPA',
-      'ความต้องการของผู้ใช้ (Needs)',
-      'ระดับความเครียดล่าสุด',
-      'Pre-test คะแนน (/40)',
-      'Pre-test Safety',
-      'Pre-test ระดับ',
-      'Post-test คะแนน (/40)',
-      'Post-test Safety',
-      'Post-test ระดับ',
-      'ผลต่าง (Post - Pre)',
-      'สรุปติดตามผล Before & After',
-      'คะแนนพลังใจสะสม',
-      'กิจกรรมฮีลใจ (ครั้ง)',
-      'Mind Quest (ผ่าน/6)',
-      'Mind Quest รายสัปดาห์ (0/3)',
-      'Mind Quest คะแนน',
-      'รอบหายใจ พุท-โธ',
-      'ชาเลนจ์ 21 วัน (0/21)',
-      'สถานะภารกิจ 21 วัน & รายสัปดาห์',
-      'แบบประเมินวิจัย (/25)',
-      'ประเมินที่ 2 Pre (Mean)',
-      'ประเมินที่ 2 Post (Mean)',
-      'ประเมินที่ 3 ความพึงพอใจ (Mean)',
-      'เช็กอินอารมณ์ (ครั้ง)',
-      'ไดอารี่ใจ (ครั้ง)',
-      'ขอคำปรึกษา (ครั้ง)',
-      'สิ่งที่ภูมิใจในตนเอง',
-      'แผนดูแลตนเอง',
-      'วิธีผ่อนคลายที่ชอบมากที่สุด',
-      'เหตุผลวิธีที่ชอบ',
-      'อัปเดตล่าสุด',
-    ],
-  ];
-
-  users.forEach((u, idx) => {
-    const fu =
-      u.stressPre && u.stressPost
-        ? evaluatePrePostFollowUp(u.stressPre, u.stressPost)
-        : null;
-    const diffStr =
-      u.stressPre && u.stressPost
-        ? u.stressPost.score - u.stressPre.score > 0
-          ? `+${u.stressPost.score - u.stressPre.score}`
-          : String(u.stressPost.score - u.stressPre.score)
-        : '-';
-    const fuStatus = fu
-      ? fu.outcome === 'improved'
-        ? 'ดีขึ้น (ลดความเครียด)'
-        : fu.outcome === 'high_risk'
-          ? 'เสี่ยงสูง (แนะนำพบผู้เชี่ยวชาญ)'
-          : fu.outcome === 'worsened'
-            ? 'แย่ลง (แนะนำพบผู้เชี่ยวชาญ)'
-            : 'คงที่'
-      : u.stressPre
-        ? 'รอทำ Post-test'
-        : 'ยังไม่คัดกรอง';
-    const isComplete21 = Boolean(
-      u.unlockedCert || (u.challengeCompletedCount >= 21 && u.weeklyQuestCount >= 3)
-    );
-
-    masterRows.push([
-      idx + 1,
-      u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน'),
-      u.email || '-',
-      u.pdpaAccepted ? 'ยินยอมแล้ว' : 'ยังไม่บันทึก',
-      u.userNeeds.length ? u.userNeeds.join(', ') : '-',
-      tierText(u.lastStressTier),
-      u.stressPre ? u.stressPre.score : '-',
-      u.stressPre ? u.stressPre.safety : '-',
-      u.stressPre ? tierText(u.stressPre.tier) : '-',
-      u.stressPost ? u.stressPost.score : '-',
-      u.stressPost ? u.stressPost.safety : '-',
-      u.stressPost ? tierText(u.stressPost.tier) : '-',
-      diffStr,
-      fuStatus,
-      u.points,
-      u.healingActivities,
-      `${u.mindQuestCompletedGames.length}/6`,
-      `${u.weeklyQuestCount}/3 สัปดาห์`,
-      u.mindQuestScore,
-      u.mindQuestPuthoCycles,
-      `${u.challengeCompletedCount}/21`,
-      isComplete21
-        ? 'ครบเงื่อนไข 21 วัน & 3 สัปดาห์'
-        : `กำลังสะสม (${u.challengeCompletedCount}/21 วัน, ${u.weeklyQuestCount}/3 สัปดาห์)`,
-      u.researchAssessment ? u.researchAssessment.total : '-',
-      u.assessment2Pre ? u.assessment2Pre.mean : '-',
-      u.assessment2Post ? u.assessment2Post.mean : '-',
-      u.assessment3 ? u.assessment3.mean : '-',
-      u.moods.length,
-      u.journalCount,
-      u.referrals.length,
-      u.mindQuestLastProudText || '-',
-      u.mindQuestLastSelfCare || '-',
-      u.preferredMethod || '-',
-      u.preferredMethodNote || '-',
-      formatDateOrDash(u.updatedAtMs),
-    ]);
-  });
-
-  // Tab 3: Pre/Post Stress Logs (Username and Gmail only)
-  const stressRows: SheetCell[][] = [
-    [
-      'ชื่อผู้ใช้งาน (Username)',
-      'อีเมลผู้ใช้งาน (Gmail / Email)',
-      'รอบการประเมิน',
-      'คะแนนรวม (/40)',
-      'คะแนน Safety (/2)',
-      'ระดับความเครียด',
-      'คำตอบ T-PSS-10 (10 ข้อ)',
-      'ความต้องการ',
-      'วันเวลาที่ประเมิน',
-    ],
-  ];
-  users.forEach((u) => {
-    const uName = u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน');
-    const logs = u.stressLogs.length
-      ? u.stressLogs
-      : [u.stressPre, u.stressPost].filter((x): x is NonNullable<typeof x> => x !== null);
-    logs.forEach((l) => {
-      stressRows.push([
-        uName,
-        u.email || '-',
-        l.phase === 'pre' ? 'Pre-test (ก่อนกิจกรรม)' : 'Post-test (หลังกิจกรรม)',
-        l.score,
-        l.safety,
-        tierText(l.tier),
-        l.answers.length ? l.answers.join(', ') : '-',
-        l.needs.length ? l.needs.join(', ') : '-',
-        l.dateText || formatDateOrDash(l.timestamp),
-      ]);
-    });
-  });
-
-  // Tab 4: Research & Assessments 2/3 (Username and Gmail only)
-  const assessRows: SheetCell[][] = [
-    [
-      'ชื่อผู้ใช้งาน (Username)',
-      'อีเมลผู้ใช้งาน (Gmail / Email)',
-      'ประเภทแบบประเมิน',
-      'คะแนนรวม',
-      'ค่าเฉลี่ย (Mean)',
-      'คำตอบรายข้อ',
-      'วันที่ / เวลา',
-    ],
-  ];
-  users.forEach((u) => {
-    const uName = u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน');
-    if (u.researchAssessment) {
-      assessRows.push([
-        uName,
-        u.email || '-',
-        'แบบประเมินความพึงพอใจงานวิจัย (5 ข้อ / เต็ม 25)',
-        u.researchAssessment.total,
-        Number((u.researchAssessment.total / 5).toFixed(2)),
-        u.researchAssessment.answers?.join(', ') || '-',
-        u.researchAssessment.date || '-',
-      ]);
-    }
-    if (u.assessment2Pre) {
-      assessRows.push([
-        uName,
-        u.email || '-',
-        'แบบประเมินที่ 2 การจัดการความเครียด (Pre-test)',
-        u.assessment2Pre.total,
-        u.assessment2Pre.mean,
-        u.assessment2Pre.answers.join(', ') || '-',
-        u.assessment2Pre.dateText || formatDateOrDash(u.assessment2Pre.timestamp),
-      ]);
-    }
-    if (u.assessment2Post) {
-      assessRows.push([
-        uName,
-        u.email || '-',
-        'แบบประเมินที่ 2 การจัดการความเครียด (Post-test)',
-        u.assessment2Post.total,
-        u.assessment2Post.mean,
-        u.assessment2Post.answers.join(', ') || '-',
-        u.assessment2Post.dateText || formatDateOrDash(u.assessment2Post.timestamp),
-      ]);
-    }
-    if (u.assessment3) {
-      assessRows.push([
-        uName,
-        u.email || '-',
-        'แบบประเมินที่ 3 ความพึงพอใจต่อนวัตกรรม (Post-test)',
-        u.assessment3.total,
-        u.assessment3.mean,
-        u.assessment3.answers.join(', ') || '-',
-        u.assessment3.dateText || formatDateOrDash(u.assessment3.timestamp),
-      ]);
-    }
-  });
-
-  // Tab 5: Mood Check-ins (Username and Gmail only)
-  const moodRows: SheetCell[][] = [
-    [
-      'ชื่อผู้ใช้งาน (Username)',
-      'อีเมลผู้ใช้งาน (Gmail / Email)',
-      'อารมณ์',
-      'ระดับความสดใส (1–5)',
-      'ปัจจัยกระตุ้น (Tags)',
-      'ข้อความบันทึกเพิ่มเติม',
-      'วันเวลา',
-    ],
-  ];
-  users.forEach((u) => {
-    const uName = u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน');
-    u.moods.forEach((m) => {
-      moodRows.push([
-        uName,
-        u.email || '-',
-        `${m.emoji} ${m.label}`,
-        m.score,
-        m.tags.length ? m.tags.join(', ') : '-',
-        m.note || '-',
-        formatDateOrDash(m.timestamp),
-      ]);
-    });
-  });
-
-  // Tab 6: Referrals & UAT (Username and Gmail only)
-  const refUatRows: SheetCell[][] = [
-    [
-      'ประเภทข้อมูล',
-      'ชื่อผู้ใช้งาน (Username)',
-      'อีเมลผู้ใช้งาน (Gmail / Email)',
-      'ช่องทาง / บทบาทผู้ทดสอบ',
-      'ความเร่งด่วน / คะแนนความง่าย (1–5)',
-      'รายละเอียด / ข้อเสนอแนะ',
-      'อุปกรณ์ที่ทดสอบ',
-      'วันเวลา',
-    ],
-  ];
-  users.forEach((u) => {
-    const uName = u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน');
-    u.referrals.forEach((r) => {
-      refUatRows.push([
-        'คำขอปรึกษาผู้เชี่ยวชาญ',
-        uName,
-        u.email || '-',
-        r.channel,
-        r.urgency,
-        r.note || '-',
-        '-',
-        formatDateOrDash(r.timestamp),
-      ]);
-    });
-    u.testFeedbacks.forEach((f) => {
-      refUatRows.push([
-        `ผลทดลองใช้ UAT (${f.issueType})`,
-        uName,
-        u.email || '-',
-        f.testerRole,
-        `${f.usabilityScore}/5`,
-        f.comment || '-',
-        f.deviceInfo || '-',
-        formatDateOrDash(f.timestamp),
-      ]);
-    });
-  });
-
-  return [
-    { tabName: 'ภาพรวมสถิติระบบ', rows: summaryRows },
-    { tabName: 'รายชื่อและสรุปรายบุคคล', rows: masterRows },
-    { tabName: 'ผลคัดกรอง Pre-Post รายครั้ง', rows: stressRows },
-    { tabName: 'แบบประเมินวิจัยและนวัตกรรม', rows: assessRows },
-    { tabName: 'บันทึกอารมณ์รายวัน', rows: moodRows },
-    { tabName: 'คำขอปรึกษาและผลUAT', rows: refUatRows },
-  ];
-}
-
-async function applyEasyReadFormatting(
-  accessToken: string,
-  spreadsheetId: string,
-  sheetMetaList: { sheetId: number; title: string }[]
-): Promise<void> {
-  const requests: Record<string, unknown>[] = [];
-  sheetMetaList.forEach((meta) => {
-    requests.push({
-      updateSheetProperties: {
-        properties: {
-          sheetId: meta.sheetId,
-          gridProperties: { frozenRowCount: 1 },
-        },
-        fields: 'gridProperties.frozenRowCount',
-      },
-    });
-    requests.push({
-      repeatCell: {
-        range: {
-          sheetId: meta.sheetId,
-          startRowIndex: 0,
-          endRowIndex: 1,
-        },
-        cell: {
-          userEnteredFormat: {
-            backgroundColor: { red: 0.86, green: 0.94, blue: 1.0 },
-            textFormat: {
-              bold: true,
-              fontSize: 10,
-              foregroundColor: { red: 0.09, green: 0.14, blue: 0.23 },
-            },
-            verticalAlignment: 'MIDDLE',
-            wrapStrategy: 'WRAP',
-          },
-        },
-        fields: 'userEnteredFormat(backgroundColor,textFormat,verticalAlignment,wrapStrategy)',
-      },
-    });
-    requests.push({
-      autoResizeDimensions: {
-        dimensions: {
-          sheetId: meta.sheetId,
-          dimension: 'COLUMNS',
-          startIndex: 0,
-          endIndex: 35,
-        },
-      },
-    });
-  });
-
-  if (requests.length === 0) return;
-
-  await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ requests }),
-    }
-  );
-}
-
-export async function shareSpreadsheetAnyoneCanView(
-  accessToken: string,
-  spreadsheetId: string
-): Promise<{ shared: boolean; alreadyShared?: boolean; statusCode?: number; errorMessage?: string }> {
-  const cleanId = extractSpreadsheetId(spreadsheetId);
-  if (!cleanId) {
-    return { shared: false, errorMessage: 'รหัสไฟล์ Google Sheets ไม่ถูกต้อง' };
-  }
-
-  try {
-    const checkRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}/permissions?fields=permissions(id,type,role)`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      }
-    );
-
-    if (checkRes.ok) {
-      const checkJson = (await checkRes.json()) as {
-        permissions?: { id?: string; type?: string; role?: string }[];
-      };
-      const hasAnyoneReader = (checkJson.permissions || []).some(
-        (p) =>
-          p.type === 'anyone' &&
-          (p.role === 'reader' || p.role === 'writer' || p.role === 'commenter')
-      );
-      if (hasAnyoneReader) {
-        return { shared: true, alreadyShared: true };
-      }
-    } else if (checkRes.status === 401) {
-      return {
-        shared: false,
-        statusCode: 401,
-        errorMessage: '401 เซสชัน Google หมดอายุ กรุณากด Sign in with Google ใหม่อีกครั้งค่ะ',
-      };
-    }
-
-    const permRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}/permissions`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          role: 'reader',
-          type: 'anyone',
-        }),
-      }
-    );
-
-    if (permRes.ok) {
-      return { shared: true, alreadyShared: false };
-    }
-
-    const errText = await permRes.text();
-    if (permRes.status === 401) {
-      return {
-        shared: false,
-        statusCode: 401,
-        errorMessage: '401 เซสชัน Google หมดอายุ กรุณากด Sign in with Google ใหม่อีกครั้งค่ะ',
-      };
-    }
-    if (permRes.status === 403 || permRes.status === 404) {
-      return {
-        shared: false,
-        statusCode: permRes.status,
-        errorMessage:
-          'ยังไม่สามารถตั้งค่าการแชร์อัตโนมัติบนไฟล์นี้ได้ (อาจต้องกด Sign in with Google ใหม่ หรือสร้างไฟล์ใหม่ผ่านระบบเพื่อให้แอปมีสิทธิ์ตั้งค่าลิงก์สาธารณะ)',
-      };
-    }
-    return {
-      shared: false,
-      statusCode: permRes.status,
-      errorMessage: `ตั้งค่าการแชร์ไฟล์ไม่สำเร็จ (${permRes.status}): ${errText}`,
-    };
-  } catch (err) {
-    return {
-      shared: false,
-      errorMessage: err instanceof Error ? err.message : 'ไม่สามารถตั้งค่าการแชร์ Google Drive ได้',
-    };
-  }
-}
-
-export async function createAndPopulateGoogleSheet(
-  accessToken: string,
-  users: UserExportRecord[],
-  customTitle?: string,
-  options?: { shareAnyoneCanView?: boolean }
-): Promise<{
-  spreadsheetId: string;
+export interface LiveSheetsDashboardData {
+  ok: boolean;
   spreadsheetUrl: string;
-  title: string;
-  sharedAnyoneCanView: boolean;
-  shareWarning?: string;
-}> {
-  const title =
-    (customTitle || '').trim() ||
-    `Buddy Heal Jai - สถิติผู้ใช้งานทั้งหมด (${formatThaiDateTime(Date.now())})`;
-  const tables = buildSpreadsheetTables(users);
-
-  const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      properties: {
-        title,
-        locale: 'th_TH',
-        timeZone: 'Asia/Bangkok',
-      },
-      sheets: tables.map((t, idx) => ({
-        properties: {
-          title: t.tabName,
-          index: idx,
-          gridProperties: { frozenRowCount: 1 },
-        },
-      })),
-    }),
-  });
-
-  if (!createRes.ok) {
-    const errText = await createRes.text();
-    throw new Error(`สร้างไฟล์ Google Sheets ไม่สำเร็จ (${createRes.status}): ${errText}`);
-  }
-
-  const created = (await createRes.json()) as {
-    spreadsheetId: string;
-    spreadsheetUrl?: string;
-    sheets?: { properties?: { sheetId?: number; title?: string } }[];
-  };
-
-  const spreadsheetId = created.spreadsheetId;
-  const spreadsheetUrl =
-    created.spreadsheetUrl && isSafeGoogleSheetsUrl(created.spreadsheetUrl)
-      ? created.spreadsheetUrl
-      : `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
-
-  // Use actual tab names returned by metadata
-  const returnedSheets = (created.sheets || [])
-    .map((s) => ({
-      sheetId: Number(s.properties?.sheetId ?? 0),
-      title: String(s.properties?.title ?? ''),
-    }))
-    .filter((s) => Boolean(s.title));
-
-  const valueData = tables.map((t) => ({
-    range: `'${t.tabName}'!A1`,
-    majorDimension: 'ROWS',
-    values: t.rows,
-  }));
-
-  const writeRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
-        data: valueData,
-      }),
-    }
-  );
-
-  if (!writeRes.ok) {
-    const errText = await writeRes.text();
-    throw new Error(`เขียนข้อมูลลง Google Sheets ไม่สำเร็จ (${writeRes.status}): ${errText}`);
-  }
-
-  try {
-    await applyEasyReadFormatting(accessToken, spreadsheetId, returnedSheets);
-  } catch {
-    // Non-fatal if auto-formatting hits a partial hiccup; data is already written
-  }
-
-  let sharedAnyoneCanView = false;
-  let shareWarning: string | undefined;
-  if (options?.shareAnyoneCanView) {
-    const shareRes = await shareSpreadsheetAnyoneCanView(accessToken, spreadsheetId);
-    sharedAnyoneCanView = shareRes.shared;
-    if (!shareRes.shared) {
-      shareWarning = shareRes.errorMessage;
-    }
-  }
-
-  return { spreadsheetId, spreadsheetUrl, title, sharedAnyoneCanView, shareWarning };
-}
-
-export async function updateExistingGoogleSheet(
-  accessToken: string,
-  spreadsheetId: string,
-  users: UserExportRecord[],
-  options?: { shareAnyoneCanView?: boolean }
-): Promise<{
   spreadsheetId: string;
-  spreadsheetUrl: string;
   title: string;
-  sharedAnyoneCanView: boolean;
-  shareWarning?: string;
-}> {
-  const cleanId = extractSpreadsheetId(spreadsheetId);
-  if (!cleanId) {
-    throw new Error('รหัสหรือ URL ของ Google Sheets ไม่ถูกต้อง');
-  }
-
-  // Always fetch metadata first per Sheets API best practices (avoid assuming tab names)
-  const metaRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanId)}?fields=properties.title,spreadsheetUrl,sheets.properties(sheetId,title)`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
-  );
-
-  if (!metaRes.ok) {
-    const errText = await metaRes.text();
-    throw new Error(`ไม่สามารถเข้าถึง Google Sheets เดิมได้ (${metaRes.status}): ${errText}`);
-  }
-
-  const meta = (await metaRes.json()) as {
-    properties?: { title?: string };
-    spreadsheetUrl?: string;
-    sheets?: { properties?: { sheetId?: number; title?: string } }[];
+  generatedAt: string;
+  kpis: {
+    totalVisits: number;
+    uniqueUsers: number;
+    newUsers: number;
+    returningUsers: number;
+    todayVisitors: number;
+    todayVisits: number;
+    weekVisitors: number;
+    weekVisits: number;
+    monthVisitors: number;
+    monthVisits: number;
+    totalActivities: number;
+    challenge21DailyLogs: number;
+    challenge21Completions: number;
+    weeklyQuestCompletions: number;
+    totalGamePlays: number;
   };
-
-  const existingTitle = meta.properties?.title || 'Buddy Heal Jai - สถิติผู้ใช้งาน';
-  const existingTabs = new Map<string, number>();
-  (meta.sheets || []).forEach((s) => {
-    if (s.properties?.title !== undefined && s.properties?.sheetId !== undefined) {
-      existingTabs.set(s.properties.title, s.properties.sheetId);
-    }
-  });
-
-  const tables = buildSpreadsheetTables(users);
-  const addSheetRequests: Record<string, unknown>[] = [];
-  tables.forEach((t) => {
-    if (!existingTabs.has(t.tabName)) {
-      addSheetRequests.push({
-        addSheet: {
-          properties: {
-            title: t.tabName,
-            gridProperties: { frozenRowCount: 1 },
-          },
-        },
-      });
-    }
-  });
-
-  if (addSheetRequests.length > 0) {
-    const addRes = await fetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanId)}:batchUpdate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          includeSpreadsheetInResponse: true,
-          requests: addSheetRequests,
-        }),
-      }
-    );
-    if (addRes.ok) {
-      const updatedMeta = (await addRes.json()) as {
-        updatedSpreadsheet?: {
-          sheets?: { properties?: { sheetId?: number; title?: string } }[];
-        };
-      };
-      (updatedMeta.updatedSpreadsheet?.sheets || []).forEach((s) => {
-        if (s.properties?.title && s.properties?.sheetId !== undefined) {
-          existingTabs.set(s.properties.title, s.properties.sheetId);
-        }
-      });
-    }
-  }
-
-  // Clear existing ranges for those 6 tabs before writing fresh rows
-  await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanId)}/values:batchClear`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        ranges: tables.map((t) => `'${t.tabName}'!A:AI`),
-      }),
-    }
-  );
-
-  const writeRes = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanId)}/values:batchUpdate`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
-        data: tables.map((t) => ({
-          range: `'${t.tabName}'!A1`,
-          majorDimension: 'ROWS',
-          values: t.rows,
-        })),
-      }),
-    }
-  );
-
-  if (!writeRes.ok) {
-    const errText = await writeRes.text();
-    throw new Error(`อัปเดตข้อมูลเข้า Google Sheets ไม่สำเร็จ (${writeRes.status}): ${errText}`);
-  }
-
-  const targetMetaList = tables
-    .map((t) => ({
-      sheetId: existingTabs.get(t.tabName) ?? -1,
-      title: t.tabName,
-    }))
-    .filter((m) => m.sheetId >= 0);
-
-  try {
-    await applyEasyReadFormatting(accessToken, cleanId, targetMetaList);
-  } catch {
-    // Non-fatal
-  }
-
-  let sharedAnyoneCanView = false;
-  let shareWarning: string | undefined;
-  if (options?.shareAnyoneCanView) {
-    const shareRes = await shareSpreadsheetAnyoneCanView(accessToken, cleanId);
-    sharedAnyoneCanView = shareRes.shared;
-    if (!shareRes.shared) {
-      shareWarning = shareRes.errorMessage;
-    }
-  }
-
-  const spreadsheetUrl =
-    meta.spreadsheetUrl && isSafeGoogleSheetsUrl(meta.spreadsheetUrl)
-      ? meta.spreadsheetUrl
-      : `https://docs.google.com/spreadsheets/d/${cleanId}/edit`;
-
-  return {
-    spreadsheetId: cleanId,
-    spreadsheetUrl,
-    title: existingTitle,
-    sharedAnyoneCanView,
-    shareWarning,
-  };
+  gameStats: LiveGameStat[];
+  activityByCategory: LiveActivityCategoryStat[];
+  recentVisitors: LiveVisitorRow[];
+  dailyTrends: LiveTrendPoint[];
+  weeklyTrends: LiveTrendPoint[];
+  monthlyTrends: LiveTrendPoint[];
 }
 
-export function isValidAppsScriptWebhookUrl(url: string): boolean {
+const ANON_VISITOR_STORAGE_KEY = 'bhj_anon_visitor_v1';
+const VISIT_SESSION_FLAG_KEY = 'bhj_visit_logged_session_v1';
+let memoryAnonVisitorId: string | null = null;
+let memoryVisitLogged = false;
+let cachedEndpointUrl: string | null = null;
+let endpointFetchedAt = 0;
+
+export function isValidAppsScriptUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 300) return false;
   try {
-    const parsed = new URL(url.trim());
+    const u = new URL(trimmed);
     return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname === 'script.google.com' &&
-      /^\/macros\/s\/[a-zA-Z0-9_-]{10,160}\/exec$/.test(parsed.pathname) &&
-      !parsed.username &&
-      !parsed.password &&
-      !parsed.search &&
-      !parsed.hash
+      u.protocol === 'https:' &&
+      u.hostname === 'script.google.com' &&
+      /^\/macros\/s\/[a-zA-Z0-9_-]{10,160}\/exec$/.test(u.pathname) &&
+      !u.search &&
+      !u.hash
     );
   } catch {
     return false;
   }
 }
 
-export function buildUserAppsScriptPayload(
-  u: UserExportRecord,
-  rowNumber = 1
-): {
-  uid: string;
-  email: string;
-  masterRow: SheetCell[];
-  stressRows: SheetCell[][];
-  assessRows: SheetCell[][];
-  moodRows: SheetCell[][];
-  refUatRows: SheetCell[][];
+export function isSafeGoogleSheetsUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 300) return false;
+  return /^https:\/\/docs\.google\.com\/spreadsheets\/d\/[a-zA-Z0-9_-]{10,120}/.test(trimmed);
+}
+
+export function extractSpreadsheetIdFromUrl(url: string): string {
+  const match = url.trim().match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{10,120})/);
+  return match ? match[1] : '';
+}
+
+export function getOrCreateAnonVisitorId(): string {
+  if (memoryAnonVisitorId) return memoryAnonVisitorId;
+  if (typeof window === 'undefined') {
+    memoryAnonVisitorId = `v_srv_${Math.random().toString(36).slice(2, 12)}`;
+    return memoryAnonVisitorId;
+  }
+
+  try {
+    const existing = window.localStorage.getItem(ANON_VISITOR_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      memoryAnonVisitorId = existing;
+      return existing;
+    }
+  } catch {
+    // Safari private mode / restricted storage fallback
+  }
+
+  const randomHex =
+    typeof window.crypto?.randomUUID === 'function'
+      ? window.crypto.randomUUID().replace(/-/g, '').slice(0, 18)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const generated = `v_${randomHex}`;
+  memoryAnonVisitorId = generated;
+
+  try {
+    window.localStorage.setItem(ANON_VISITOR_STORAGE_KEY, generated);
+  } catch {
+    // Ignore storage restriction
+  }
+  return generated;
+}
+
+function detectDeviceType(): string {
+  if (typeof navigator === 'undefined') return 'Unknown';
+  const ua = navigator.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'iPhone / iOS';
+  if (/Android/i.test(ua)) return 'Android';
+  if (/Mobile/i.test(ua)) return 'Mobile';
+  return 'Desktop';
+}
+
+function detectBrowserType(): string {
+  if (typeof navigator === 'undefined') return 'Unknown';
+  const ua = navigator.userAgent || '';
+  if (/Line\//i.test(ua)) return 'LINE In-App';
+  if (/Edg/i.test(ua)) return 'Edge';
+  if (/CriOS|Chrome/i.test(ua)) return 'Chrome';
+  if (/Safari/i.test(ua)) return 'Safari';
+  if (/Firefox/i.test(ua)) return 'Firefox';
+  return 'Other';
+}
+
+function getBangkokClockParts(date = new Date()): {
+  dateKey: string;
+  weekKey: string;
+  monthKey: string;
+  timeTh: string;
 } {
-  const fu =
-    u.stressPre && u.stressPost ? evaluatePrePostFollowUp(u.stressPre, u.stressPost) : null;
-  const diffStr =
-    u.stressPre && u.stressPost
-      ? u.stressPost.score - u.stressPre.score > 0
-        ? `+${u.stressPost.score - u.stressPre.score}`
-        : String(u.stressPost.score - u.stressPre.score)
-      : '-';
-  const fuStatus = fu
-    ? fu.outcome === 'improved'
-      ? 'ดีขึ้น (ลดความเครียด)'
-      : fu.outcome === 'high_risk'
-        ? 'เสี่ยงสูง (แนะนำพบผู้เชี่ยวชาญ)'
-        : fu.outcome === 'worsened'
-          ? 'แย่ลง (แนะนำพบผู้เชี่ยวชาญ)'
-          : 'คงที่'
-    : u.stressPre
-      ? 'รอทำ Post-test'
-      : 'ยังไม่คัดกรอง';
+  const bkk = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+  const y = bkk.getUTCFullYear();
+  const m = String(bkk.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(bkk.getUTCDate()).padStart(2, '0');
+  const hh = String(bkk.getUTCHours()).padStart(2, '0');
+  const mm = String(bkk.getUTCMinutes()).padStart(2, '0');
+  const ss = String(bkk.getUTCSeconds()).padStart(2, '0');
 
-  const isComplete21 = Boolean(
-    u.unlockedCert || (u.challengeCompletedCount >= 21 && u.weeklyQuestCount >= 3)
+  const utcForWeek = new Date(Date.UTC(y, bkk.getUTCMonth(), bkk.getUTCDate()));
+  const dayNum = utcForWeek.getUTCDay() || 7;
+  utcForWeek.setUTCDate(utcForWeek.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(utcForWeek.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((utcForWeek.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+
+  return {
+    dateKey: `${y}-${m}-${d}`,
+    weekKey: `${utcForWeek.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`,
+    monthKey: `${y}-${m}`,
+    timeTh: `${hh}:${mm}:${ss}`,
+  };
+}
+
+export function clearCachedAnalyticsEndpoint(): void {
+  cachedEndpointUrl = null;
+  endpointFetchedAt = 0;
+}
+
+async function resolveAppsScriptUrl(): Promise<string | null> {
+  const now = Date.now();
+  if (cachedEndpointUrl && now - endpointFetchedAt < 5 * 60 * 1000) {
+    return cachedEndpointUrl;
+  }
+
+  const cloudCfg = await loadPublicAnalyticsConfig();
+  if (cloudCfg?.appsScriptUrl && isValidAppsScriptUrl(cloudCfg.appsScriptUrl)) {
+    cachedEndpointUrl = cloudCfg.appsScriptUrl.trim();
+    endpointFetchedAt = now;
+    return cachedEndpointUrl;
+  }
+
+  const envUrl = import.meta.env?.VITE_APPS_SCRIPT_URL;
+  if (typeof envUrl === 'string' && isValidAppsScriptUrl(envUrl)) {
+    cachedEndpointUrl = envUrl.trim();
+    endpointFetchedAt = now;
+    return cachedEndpointUrl;
+  }
+
+  return null;
+}
+
+async function dispatchAnalyticsEvent(
+  payload: Record<string, unknown>,
+  cloudEvent: Omit<AnonStatsEventRecord, 'id' | 'syncedToSheets'>
+): Promise<void> {
+  try {
+    await recordAnonStatsEventToCloud(cloudEvent);
+  } catch {
+    // Never disrupt regular user experience if offline
+  }
+
+  const url = await resolveAppsScriptUrl();
+  if (url) {
+    try {
+      await fetch(url, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      });
+    } catch {
+      // Optional mirror only
+    }
+  }
+}
+
+export async function trackPageVisit(pagePath?: string): Promise<void> {
+  if (memoryVisitLogged) return;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage.getItem(VISIT_SESSION_FLAG_KEY) === '1') {
+      memoryVisitLogged = true;
+      return;
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+
+  memoryVisitLogged = true;
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem(VISIT_SESSION_FLAG_KEY, '1');
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+
+  const anonId = getOrCreateAnonVisitorId();
+  const cleanPath = (pagePath || (typeof window !== 'undefined' ? window.location.pathname : '/')).slice(0, 120);
+  const deviceType = detectDeviceType();
+  const browserType = detectBrowserType();
+  const clock = getBangkokClockParts();
+
+  await dispatchAnalyticsEvent(
+    {
+      action: 'track',
+      eventType: 'visit',
+      anonId,
+      pagePath: cleanPath,
+      deviceType,
+      browserType,
+    },
+    {
+      anonId,
+      eventType: 'visit',
+      dateKey: clock.dateKey,
+      weekKey: clock.weekKey,
+      monthKey: clock.monthKey,
+      timeTh: clock.timeTh,
+      pagePath: cleanPath,
+      deviceType,
+      browserType,
+    }
   );
-
-  const uName = u.name || (u.email ? u.email.split('@')[0] : 'ผู้ใช้งาน');
-  const masterRow: SheetCell[] = [
-    rowNumber,
-    uName,
-    u.email || '-',
-    u.pdpaAccepted ? 'ยินยอมแล้ว' : 'ยังไม่บันทึก',
-    u.userNeeds.length ? u.userNeeds.join(', ') : '-',
-    tierText(u.lastStressTier),
-    u.stressPre ? u.stressPre.score : '-',
-    u.stressPre ? u.stressPre.safety : '-',
-    u.stressPre ? tierText(u.stressPre.tier) : '-',
-    u.stressPost ? u.stressPost.score : '-',
-    u.stressPost ? u.stressPost.safety : '-',
-    u.stressPost ? tierText(u.stressPost.tier) : '-',
-    diffStr,
-    fuStatus,
-    u.points,
-    u.healingActivities,
-    `${u.mindQuestCompletedGames.length}/6`,
-    `${u.weeklyQuestCount}/3 สัปดาห์`,
-    u.mindQuestScore,
-    u.mindQuestPuthoCycles,
-    `${u.challengeCompletedCount}/21`,
-    isComplete21
-      ? 'ครบเงื่อนไข 21 วัน & 3 สัปดาห์'
-      : `กำลังสะสม (${u.challengeCompletedCount}/21 วัน, ${u.weeklyQuestCount}/3 สัปดาห์)`,
-    u.researchAssessment ? u.researchAssessment.total : '-',
-    u.assessment2Pre ? u.assessment2Pre.mean : '-',
-    u.assessment2Post ? u.assessment2Post.mean : '-',
-    u.assessment3 ? u.assessment3.mean : '-',
-    u.moods.length,
-    u.journalCount,
-    u.referrals.length,
-    u.mindQuestLastProudText || '-',
-    u.mindQuestLastSelfCare || '-',
-    u.preferredMethod || '-',
-    u.preferredMethodNote || '-',
-    formatDateOrDash(u.updatedAtMs),
-    u.uid,
-  ];
-
-  const logs = u.stressLogs.length
-    ? u.stressLogs
-    : [u.stressPre, u.stressPost].filter((x): x is NonNullable<typeof x> => x !== null);
-  const stressRows: SheetCell[][] = logs.map((l) => [
-    uName,
-    u.email || '-',
-    l.phase === 'pre' ? 'Pre-test (ก่อนกิจกรรม)' : 'Post-test (หลังกิจกรรม)',
-    l.score,
-    l.safety,
-    tierText(l.tier),
-    l.answers.length ? l.answers.join(', ') : '-',
-    l.needs.length ? l.needs.join(', ') : '-',
-    l.dateText || formatDateOrDash(l.timestamp),
-    u.uid,
-  ]);
-
-  const assessRows: SheetCell[][] = [];
-  if (u.researchAssessment) {
-    assessRows.push([
-      uName,
-      u.email || '-',
-      'แบบประเมินความพึงพอใจงานวิจัย (5 ข้อ / เต็ม 25)',
-      u.researchAssessment.total,
-      Number((u.researchAssessment.total / 5).toFixed(2)),
-      u.researchAssessment.answers?.join(', ') || '-',
-      u.researchAssessment.date || '-',
-      u.uid,
-    ]);
-  }
-  if (u.assessment2Pre) {
-    assessRows.push([
-      uName,
-      u.email || '-',
-      'แบบประเมินที่ 2 การจัดการความเครียด (Pre-test)',
-      u.assessment2Pre.total,
-      u.assessment2Pre.mean,
-      u.assessment2Pre.answers.join(', ') || '-',
-      u.assessment2Pre.dateText || formatDateOrDash(u.assessment2Pre.timestamp),
-      u.uid,
-    ]);
-  }
-  if (u.assessment2Post) {
-    assessRows.push([
-      uName,
-      u.email || '-',
-      'แบบประเมินที่ 2 การจัดการความเครียด (Post-test)',
-      u.assessment2Post.total,
-      u.assessment2Post.mean,
-      u.assessment2Post.answers.join(', ') || '-',
-      u.assessment2Post.dateText || formatDateOrDash(u.assessment2Post.timestamp),
-      u.uid,
-    ]);
-  }
-  if (u.assessment3) {
-    assessRows.push([
-      uName,
-      u.email || '-',
-      'แบบประเมินที่ 3 ความพึงพอใจต่อนวัตกรรม (Post-test)',
-      u.assessment3.total,
-      u.assessment3.mean,
-      u.assessment3.answers.join(', ') || '-',
-      u.assessment3.dateText || formatDateOrDash(u.assessment3.timestamp),
-      u.uid,
-    ]);
-  }
-
-  const moodRows: SheetCell[][] = u.moods.map((m) => [
-    uName,
-    u.email || '-',
-    `${m.emoji} ${m.label}`,
-    m.score,
-    m.tags.length ? m.tags.join(', ') : '-',
-    m.note || '-',
-    formatDateOrDash(m.timestamp),
-    u.uid,
-  ]);
-
-  const refUatRows: SheetCell[][] = [
-    ...u.referrals.map((r): SheetCell[] => [
-      'คำขอปรึกษาผู้เชี่ยวชาญ',
-      uName,
-      u.email || '-',
-      r.channel,
-      r.urgency,
-      r.note || '-',
-      '-',
-      formatDateOrDash(r.timestamp),
-      u.uid,
-    ]),
-    ...u.testFeedbacks.map((f): SheetCell[] => [
-      `ผลทดลองใช้ UAT (${f.issueType})`,
-      uName,
-      u.email || '-',
-      f.testerRole,
-      `${f.usabilityScore}/5`,
-      f.comment || '-',
-      f.deviceInfo || '-',
-      formatDateOrDash(f.timestamp),
-      u.uid,
-    ]),
-  ];
-
-  return {
-    uid: u.uid,
-    email: u.email,
-    masterRow,
-    stressRows,
-    assessRows,
-    moodRows,
-    refUatRows,
-  };
 }
 
-export function buildAllUsersAppsScriptTables(users: UserExportRecord[]): {
-  tabName: (typeof SHEET_TABS)[number];
-  rows: SheetCell[][];
-}[] {
-  const base = buildSpreadsheetTables(users);
-  const summaryTable = base[0];
-  const masterRows: SheetCell[][] = [[...base[1].rows[0], 'รหัสอ้างอิงผู้ใช้ (UID)']];
-  const stressRows: SheetCell[][] = [[...base[2].rows[0], 'รหัสอ้างอิงผู้ใช้ (UID)']];
-  const assessRows: SheetCell[][] = [[...base[3].rows[0], 'รหัสอ้างอิงผู้ใช้ (UID)']];
-  const moodRows: SheetCell[][] = [[...base[4].rows[0], 'รหัสอ้างอิงผู้ใช้ (UID)']];
-  const refUatRows: SheetCell[][] = [[...base[5].rows[0], 'รหัสอ้างอิงผู้ใช้ (UID)']];
+export async function trackActivityEvent(
+  activityCategory:
+    | 'mood_checkin'
+    | 'healing_activity'
+    | 'journal'
+    | 'affirmation'
+    | 'challenge_21day'
+    | 'weekly_quest'
+    | 'challenge_21_complete'
+    | 'pre_test'
+    | 'post_test'
+    | 'research_assessment',
+  activityName: string
+): Promise<void> {
+  const anonId = getOrCreateAnonVisitorId();
+  const cleanName = activityName.slice(0, 120);
+  const clock = getBangkokClockParts();
 
-  users.forEach((u, idx) => {
-    const p = buildUserAppsScriptPayload(u, idx + 1);
-    masterRows.push(p.masterRow);
-    stressRows.push(...p.stressRows);
-    assessRows.push(...p.assessRows);
-    moodRows.push(...p.moodRows);
-    refUatRows.push(...p.refUatRows);
-  });
-
-  return [
-    summaryTable,
-    { tabName: 'รายชื่อและสรุปรายบุคคล', rows: masterRows },
-    { tabName: 'ผลคัดกรอง Pre-Post รายครั้ง', rows: stressRows },
-    { tabName: 'แบบประเมินวิจัยและนวัตกรรม', rows: assessRows },
-    { tabName: 'บันทึกอารมณ์รายวัน', rows: moodRows },
-    { tabName: 'คำขอปรึกษาและผลUAT', rows: refUatRows },
-  ];
+  await dispatchAnalyticsEvent(
+    {
+      action: 'track',
+      eventType: 'activity',
+      anonId,
+      activityCategory,
+      activityName: cleanName,
+    },
+    {
+      anonId,
+      eventType: 'activity',
+      dateKey: clock.dateKey,
+      weekKey: clock.weekKey,
+      monthKey: clock.monthKey,
+      timeTh: clock.timeTh,
+      activityCategory,
+      activityName: cleanName,
+    }
+  );
 }
 
-export interface RealtimeSyncStatus {
-  configured: boolean;
-  source: 'env' | 'admin_runtime' | 'none';
-  updatedAt: number;
-  webhookUrlPreview?: string;
-  sheetUrl?: string;
-  sheetTitle?: string;
+export async function trackGameEvent(
+  gameKey: string,
+  gameName: string,
+  gameCategory: 'Relaxing Game' | 'Mind Quest'
+): Promise<void> {
+  const anonId = getOrCreateAnonVisitorId();
+  const cleanKey = gameKey.slice(0, 60);
+  const cleanName = gameName.slice(0, 120);
+  const clock = getBangkokClockParts();
+
+  await dispatchAnalyticsEvent(
+    {
+      action: 'track',
+      eventType: 'game',
+      anonId,
+      gameKey: cleanKey,
+      gameName: cleanName,
+      gameCategory,
+    },
+    {
+      anonId,
+      eventType: 'game',
+      dateKey: clock.dateKey,
+      weekKey: clock.weekKey,
+      monthKey: clock.monthKey,
+      timeTh: clock.timeTh,
+      gameKey: cleanKey,
+      gameName: cleanName,
+      gameCategory,
+    }
+  );
 }
 
-export async function getRealtimeSyncStatus(): Promise<RealtimeSyncStatus | null> {
-  const user = auth.currentUser;
-  const idToken = user ? await user.getIdToken().catch(() => null) : null;
-  const headers: Record<string, string> = {};
-  if (idToken) {
-    headers['Authorization'] = `Bearer ${idToken}`;
-  }
-  const res = await fetch('/api/sheets/realtime-status', { headers });
-  if (!res.ok) return null;
-  return (await res.json()) as RealtimeSyncStatus;
-}
-
-export async function configureRealtimeWebhook(
-  webhookUrl: string,
-  options?: { sheetUrl?: string; sheetTitle?: string }
-): Promise<{
-  ok: boolean;
-  configured: boolean;
-  source?: string;
-  error?: string;
-}> {
-  const user = auth.currentUser;
-  const idToken = user ? await user.getIdToken().catch(() => null) : null;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (idToken) {
-    headers['Authorization'] = `Bearer ${idToken}`;
-  }
-
-  const payload: Record<string, unknown> = webhookUrl.trim()
-    ? { webhookUrl: webhookUrl.trim() }
-    : { clear: true };
-  if (options?.sheetUrl) payload.sheetUrl = options.sheetUrl;
-  if (options?.sheetTitle) payload.sheetTitle = options.sheetTitle;
-
-  const res = await fetch('/api/sheets/realtime-config', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = (await res.json()) as {
-    ok?: boolean;
-    configured?: boolean;
-    source?: string;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || 'ตั้งค่าลิงก์ Apps Script ไม่สำเร็จ');
-  }
-  return {
-    ok: Boolean(data.ok),
-    configured: Boolean(data.configured),
-    source: data.source,
-  };
-}
-
-export async function syncAllUsersRealtime(
-  users: UserExportRecord[],
-  webhookUrlOverride?: string
-): Promise<{
+export async function pingAppsScriptConnection(appsScriptUrl: string): Promise<{
   ok: boolean;
   spreadsheetUrl?: string;
   spreadsheetId?: string;
   title?: string;
+  error?: string;
 }> {
-  const user = auth.currentUser;
-  const idToken = user ? await user.getIdToken().catch(() => null) : null;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (idToken) {
-    headers['Authorization'] = `Bearer ${idToken}`;
+  const cleanUrl = appsScriptUrl.trim();
+  if (!isValidAppsScriptUrl(cleanUrl)) {
+    throw new Error(
+      'URL ไม่ถูกต้อง กรุณาใส่ Web App URL จาก Google Apps Script ที่ขึ้นต้นด้วย https://script.google.com/macros/s/ และลงท้ายด้วย /exec'
+    );
   }
 
-  const tables = buildAllUsersAppsScriptTables(users);
-  const res = await fetch('/api/sheets/realtime-sync-all', {
+  const postRes = await fetch(cleanUrl, {
     method: 'POST',
-    headers,
-    body: JSON.stringify({
-      tables,
-      webhookUrl: webhookUrlOverride?.trim() || undefined,
-    }),
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ action: 'ping' }),
   });
-  const data = (await res.json()) as {
+
+  if (!postRes.ok) {
+    throw new Error(`Google Apps Script ตอบกลับสถานะ HTTP ${postRes.status}`);
+  }
+  const data = (await postRes.json()) as {
     ok?: boolean;
     spreadsheetUrl?: string;
     spreadsheetId?: string;
     title?: string;
     error?: string;
   };
-  if (!res.ok) {
-    throw new Error(data.error || 'อัปเดตข้อมูลเข้า Google Sheets ไม่สำเร็จ');
+  if (!data.ok) {
+    throw new Error(data.error || 'Apps Script ปฏิเสธการเชื่อมต่อ');
   }
   return {
-    ok: Boolean(data.ok),
+    ok: true,
     spreadsheetUrl: data.spreadsheetUrl,
     spreadsheetId: data.spreadsheetId,
     title: data.title,
   };
 }
 
-let realtimeSyncTimer: number | null = null;
-let hydratedAdminUid: string | null = null;
+export async function syncPendingEventsViaAppsScript(
+  appsScriptUrl: string,
+  events: AnonStatsEventRecord[]
+): Promise<number> {
+  if (!events.length || !isValidAppsScriptUrl(appsScriptUrl)) return 0;
+  const cleanUrl = appsScriptUrl.trim();
 
-export async function hydrateServerWebhookIfAdmin(): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !isCurrentUserAdmin() || hydratedAdminUid === user.uid) return;
-  hydratedAdminUid = user.uid;
-  try {
-    const status = await getRealtimeSyncStatus();
-    if (status && status.configured) return;
-    const cfg = await loadAdminSheetConfigFromCloud(user.uid);
-    if (cfg?.realtimeEnabled && cfg.realtimeWebhookUrl && isValidAppsScriptWebhookUrl(cfg.realtimeWebhookUrl)) {
-      await configureRealtimeWebhook(cfg.realtimeWebhookUrl);
+  let totalSynced = 0;
+  for (let i = 0; i < events.length; i += 60) {
+    const chunk = events.slice(i, i + 60);
+    const res = await fetch(cleanUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        action: 'sync_batch',
+        events: chunk.map((e) => ({
+          anonId: e.anonId,
+          eventType: e.eventType,
+          dateKey: e.dateKey,
+          weekKey: e.weekKey,
+          monthKey: e.monthKey,
+          timeTh: e.timeTh,
+          pagePath: e.pagePath,
+          deviceType: e.deviceType,
+          browserType: e.browserType,
+          activityCategory: e.activityCategory,
+          activityName: e.activityName,
+          gameKey: e.gameKey,
+          gameName: e.gameName,
+          gameCategory: e.gameCategory,
+        })),
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`ซิงค์ข้อมูลเข้า Google Sheets ไม่สำเร็จ (HTTP ${res.status})`);
     }
-  } catch {
-    hydratedAdminUid = null;
+    const data = (await res.json()) as { ok?: boolean; error?: string };
+    if (!data.ok) {
+      throw new Error(data.error || 'Google Apps Script ปฏิเสธการซิงค์ข้อมูล');
+    }
+
+    await markAnonStatsEventsSynced(chunk.map((e) => e.id));
+    totalSynced += chunk.length;
   }
+
+  return totalSynced;
 }
 
-export function scheduleRealtimeSheetsSync(_state: AppState): void {
-  // Realtime background auto-sync is turned off per request ("ไม่เอาแบบ real ไทม์แล้ว ให้กดอัปเดตเอง")
-  if (realtimeSyncTimer) {
-    window.clearTimeout(realtimeSyncTimer);
-    realtimeSyncTimer = null;
+export async function fetchLiveDashboardFromSheets(
+  appsScriptUrl: string
+): Promise<LiveSheetsDashboardData> {
+  const cleanUrl = appsScriptUrl.trim();
+  if (!isValidAppsScriptUrl(cleanUrl)) {
+    throw new Error('ยังไม่ได้ตั้งค่า Google Apps Script Web App URL ที่ถูกต้อง');
   }
+
+  const endpoint = `${cleanUrl}?action=dashboard&_ts=${Date.now()}`;
+  const res = await fetch(endpoint, { method: 'GET' });
+  if (!res.ok) {
+    throw new Error(`ไม่สามารถดึงข้อมูลจาก Google Sheets ได้ (HTTP ${res.status})`);
+  }
+
+  const data = (await res.json()) as LiveSheetsDashboardData & { error?: string };
+  if (!data.ok) {
+    throw new Error(data.error || 'Google Apps Script ส่งข้อมูลกลับมาไม่สำเร็จ');
+  }
+  return data;
+}
+
+export function buildDashboardDataFromAnonEvents(
+  events: AnonStatsEventRecord[],
+  spreadsheetUrl = '',
+  title = 'Buddy Heal Jai Live Analytics (Cloud Database)'
+): LiveSheetsDashboardData {
+  const nowClock = getBangkokClockParts();
+  const todayKey = nowClock.dateKey;
+  const weekKey = nowClock.weekKey;
+  const monthKey = nowClock.monthKey;
+
+  // Sort chronologically (oldest first) so new vs returning users are computed accurately
+  const chronological = [...events].sort((a, b) => {
+    const ka = `${a.dateKey} ${a.timeTh}`;
+    const kb = `${b.dateKey} ${b.timeTh}`;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+
+  type UserAgg = {
+    firstDate: string;
+    dates: Set<string>;
+    visitCount: number;
+  };
+  const userMap = new Map<string, UserAgg>();
+
+  type PeriodAgg = {
+    periodKey: string;
+    totalVisits: number;
+    uniqueSet: Set<string>;
+    newSet: Set<string>;
+    returningSet: Set<string>;
+    activitiesCount: number;
+    challenge21Completions: number;
+    gamesPlayed: number;
+    updatedAt: string;
+  };
+
+  const getOrCreatePeriod = (map: Map<string, PeriodAgg>, key: string): PeriodAgg => {
+    let p = map.get(key);
+    if (!p) {
+      p = {
+        periodKey: key,
+        totalVisits: 0,
+        uniqueSet: new Set<string>(),
+        newSet: new Set<string>(),
+        returningSet: new Set<string>(),
+        activitiesCount: 0,
+        challenge21Completions: 0,
+        gamesPlayed: 0,
+        updatedAt: '',
+      };
+      map.set(key, p);
+    }
+    return p;
+  };
+
+  const dailyMap = new Map<string, PeriodAgg>();
+  const weeklyMap = new Map<string, PeriodAgg>();
+  const monthlyMap = new Map<string, PeriodAgg>();
+  const gameMap = new Map<string, LiveGameStat>();
+  const activityCategoryMap = new Map<string, number>();
+
+  let totalVisits = 0;
+  let totalActivities = 0;
+  let challenge21DailyLogs = 0;
+  let challenge21Completions = 0;
+  let weeklyQuestCompletions = 0;
+  let totalGamePlays = 0;
+  const recentVisitors: LiveVisitorRow[] = [];
+
+  for (const ev of chronological) {
+    const anonId = ev.anonId || 'anon';
+    const dKey = ev.dateKey || todayKey;
+    const wKey = ev.weekKey || weekKey;
+    const mKey = ev.monthKey || monthKey;
+    const stamp = `${dKey} ${ev.timeTh || ''}`.trim();
+
+    let uAgg = userMap.get(anonId);
+    const seenBefore = Boolean(uAgg);
+    if (!uAgg) {
+      uAgg = { firstDate: dKey, dates: new Set([dKey]), visitCount: 0 };
+      userMap.set(anonId, uAgg);
+    } else {
+      uAgg.dates.add(dKey);
+    }
+
+    const daily = getOrCreatePeriod(dailyMap, dKey);
+    const weekly = getOrCreatePeriod(weeklyMap, wKey);
+    const monthly = getOrCreatePeriod(monthlyMap, mKey);
+    daily.updatedAt = stamp;
+    weekly.updatedAt = stamp;
+    monthly.updatedAt = stamp;
+
+    if (ev.eventType === 'visit') {
+      totalVisits++;
+      uAgg.visitCount++;
+
+      for (const p of [daily, weekly, monthly]) {
+        p.totalVisits++;
+        p.uniqueSet.add(anonId);
+        if (seenBefore && uAgg.visitCount > 1) {
+          p.returningSet.add(anonId);
+        } else {
+          p.newSet.add(anonId);
+        }
+      }
+
+      recentVisitors.push({
+        dateKey: dKey,
+        timeTh: ev.timeTh || '',
+        pagePath: ev.pagePath || '/',
+        deviceType: ev.deviceType || 'Unknown',
+        browserType: ev.browserType || 'Unknown',
+      });
+    } else if (ev.eventType === 'activity') {
+      const cat = ev.activityCategory || 'general';
+      const is21Complete = cat === 'challenge_21_complete' ? 1 : 0;
+      totalActivities++;
+      if (cat === 'challenge_21day') challenge21DailyLogs++;
+      if (cat === 'challenge_21_complete') challenge21Completions++;
+      if (cat === 'weekly_quest') weeklyQuestCompletions++;
+      activityCategoryMap.set(cat, (activityCategoryMap.get(cat) || 0) + 1);
+
+      for (const p of [daily, weekly, monthly]) {
+        p.activitiesCount++;
+        p.challenge21Completions += is21Complete;
+      }
+    } else if (ev.eventType === 'game') {
+      const gKey = ev.gameKey || ev.gameName || 'unknown_game';
+      const gName = ev.gameName || 'เกมผ่อนคลาย';
+      const gCat = ev.gameCategory || 'Relaxing Game';
+      totalGamePlays++;
+
+      const existingGame = gameMap.get(gKey);
+      if (existingGame) {
+        existingGame.playCount++;
+        if (dKey > existingGame.lastPlayedDate) {
+          existingGame.lastPlayedDate = dKey;
+        }
+      } else {
+        gameMap.set(gKey, {
+          gameKey: gKey,
+          gameName: gName,
+          category: gCat,
+          playCount: 1,
+          lastPlayedDate: dKey,
+        });
+      }
+
+      for (const p of [daily, weekly, monthly]) {
+        p.gamesPlayed++;
+      }
+    }
+  }
+
+  let newUsers = 0;
+  let returningUsers = 0;
+  userMap.forEach((u) => {
+    if (u.dates.size > 1 || u.visitCount > 1) {
+      returningUsers++;
+    } else {
+      newUsers++;
+    }
+  });
+
+  const toTrendPoints = (map: Map<string, PeriodAgg>, maxLen: number): LiveTrendPoint[] =>
+    Array.from(map.values())
+      .sort((a, b) => (a.periodKey < b.periodKey ? -1 : 1))
+      .slice(-maxLen)
+      .map((p) => ({
+        periodKey: p.periodKey,
+        totalVisits: p.totalVisits,
+        uniqueVisitors: p.uniqueSet.size,
+        newUsers: p.newSet.size,
+        returningUsers: p.returningSet.size,
+        activitiesCount: p.activitiesCount,
+        challenge21Completions: p.challenge21Completions,
+        gamesPlayed: p.gamesPlayed,
+        updatedAt: p.updatedAt,
+      }));
+
+  const todayBucket = dailyMap.get(todayKey);
+  const weekBucket = weeklyMap.get(weekKey);
+  const monthBucket = monthlyMap.get(monthKey);
+
+  return {
+    ok: true,
+    spreadsheetUrl,
+    spreadsheetId: extractSpreadsheetIdFromUrl(spreadsheetUrl),
+    title,
+    generatedAt: `${nowClock.dateKey} ${nowClock.timeTh}`,
+    kpis: {
+      totalVisits,
+      uniqueUsers: userMap.size,
+      newUsers,
+      returningUsers,
+      todayVisitors: todayBucket ? todayBucket.uniqueSet.size : 0,
+      todayVisits: todayBucket ? todayBucket.totalVisits : 0,
+      weekVisitors: weekBucket ? weekBucket.uniqueSet.size : 0,
+      weekVisits: weekBucket ? weekBucket.totalVisits : 0,
+      monthVisitors: monthBucket ? monthBucket.uniqueSet.size : 0,
+      monthVisits: monthBucket ? monthBucket.totalVisits : 0,
+      totalActivities,
+      challenge21DailyLogs,
+      challenge21Completions,
+      weeklyQuestCompletions,
+      totalGamePlays,
+    },
+    gameStats: Array.from(gameMap.values()).sort((a, b) => b.playCount - a.playCount),
+    activityByCategory: Array.from(activityCategoryMap.entries())
+      .map(([category, count]) => ({ category, count }))
+      .sort((a, b) => b.count - a.count),
+    recentVisitors: recentVisitors.slice(-25).reverse(),
+    dailyTrends: toTrendPoints(dailyMap, 30),
+    weeklyTrends: toTrendPoints(weeklyMap, 12),
+    monthlyTrends: toTrendPoints(monthlyMap, 12),
+  };
+}
+
+const SHEET_TABS_ORDER = [
+  'Daily_Summary',
+  'Visitor_Stats',
+  'User_Stats',
+  'Activity_Stats',
+  'Game_Stats',
+] as const;
+
+type SheetCell = string | number;
+
+function buildFiveSheetValuesFromAnonEvents(events: AnonStatsEventRecord[]): {
+  visitorRows: SheetCell[][];
+  userRows: SheetCell[][];
+  activityRows: SheetCell[][];
+  gameRows: SheetCell[][];
+  summaryRows: SheetCell[][];
+  counts: {
+    visitorCount: number;
+    userCount: number;
+    activityRowCount: number;
+    gameRowCount: number;
+    summaryRowCount: number;
+  };
+} {
+  const chronological = [...events].sort((a, b) => {
+    const ka = `${a.dateKey} ${a.timeTh}`;
+    const kb = `${b.dateKey} ${b.timeTh}`;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+
+  const visitorRows: SheetCell[][] = [
+    [
+      'Timestamp_ISO',
+      'Date_Key',
+      'Time_TH',
+      'Event_Type',
+      'Page_Path',
+      'Device_Type',
+      'Browser_Type',
+      'Total_Visits_Cumulative',
+    ],
+  ];
+
+  type UserRowAcc = {
+    anonId: string;
+    firstSeenDate: string;
+    lastSeenDate: string;
+    lastSeenWeek: string;
+    lastSeenMonth: string;
+    visitCount: number;
+    lastDevice: string;
+  };
+  const userAccMap = new Map<string, UserRowAcc>();
+
+  type ActRowAcc = {
+    dateKey: string;
+    category: string;
+    name: string;
+    count: number;
+    lastUpdated: string;
+  };
+  const actAccMap = new Map<string, ActRowAcc>();
+
+  type GameRowAcc = {
+    gameKey: string;
+    gameName: string;
+    category: string;
+    playCount: number;
+    lastPlayedDate: string;
+    lastUpdated: string;
+  };
+  const gameAccMap = new Map<string, GameRowAcc>();
+
+  type SumAcc = {
+    periodType: 'Daily' | 'Weekly' | 'Monthly';
+    periodKey: string;
+    totalVisits: number;
+    uniqueSet: Set<string>;
+    newSet: Set<string>;
+    returningSet: Set<string>;
+    activitiesCount: number;
+    challenge21Completions: number;
+    gamesPlayed: number;
+    updatedAt: string;
+  };
+  const sumAccMap = new Map<string, SumAcc>();
+
+  const touchSum = (
+    periodType: 'Daily' | 'Weekly' | 'Monthly',
+    periodKey: string,
+    stamp: string
+  ): SumAcc => {
+    const mapKey = `${periodType}__${periodKey}`;
+    let row = sumAccMap.get(mapKey);
+    if (!row) {
+      row = {
+        periodType,
+        periodKey,
+        totalVisits: 0,
+        uniqueSet: new Set<string>(),
+        newSet: new Set<string>(),
+        returningSet: new Set<string>(),
+        activitiesCount: 0,
+        challenge21Completions: 0,
+        gamesPlayed: 0,
+        updatedAt: stamp,
+      };
+      sumAccMap.set(mapKey, row);
+    }
+    row.updatedAt = stamp;
+    return row;
+  };
+
+  let cumulativeVisits = 0;
+
+  for (const ev of chronological) {
+    const anonId = (ev.anonId || 'anon').slice(0, 64);
+    const dKey = ev.dateKey || '';
+    const wKey = ev.weekKey || '';
+    const mKey = ev.monthKey || '';
+    const tTh = ev.timeTh || '00:00:00';
+    const stamp = `${dKey} ${tTh}`.trim();
+    const isoStamp = dKey ? `${dKey}T${tTh}+07:00` : '';
+
+    let uRow = userAccMap.get(anonId);
+    const existed = Boolean(uRow);
+    if (!uRow) {
+      uRow = {
+        anonId,
+        firstSeenDate: dKey,
+        lastSeenDate: dKey,
+        lastSeenWeek: wKey,
+        lastSeenMonth: mKey,
+        visitCount: 0,
+        lastDevice: ev.deviceType || 'Unknown',
+      };
+      userAccMap.set(anonId, uRow);
+    } else {
+      uRow.lastSeenDate = dKey || uRow.lastSeenDate;
+      uRow.lastSeenWeek = wKey || uRow.lastSeenWeek;
+      uRow.lastSeenMonth = mKey || uRow.lastSeenMonth;
+      if (ev.deviceType) uRow.lastDevice = ev.deviceType;
+    }
+
+    const sDaily = touchSum('Daily', dKey, stamp);
+    const sWeekly = touchSum('Weekly', wKey, stamp);
+    const sMonthly = touchSum('Monthly', mKey, stamp);
+
+    if (ev.eventType === 'visit') {
+      cumulativeVisits++;
+      uRow.visitCount++;
+      visitorRows.push([
+        isoStamp,
+        dKey,
+        tTh,
+        'page_visit',
+        ev.pagePath || '/',
+        ev.deviceType || 'Unknown',
+        ev.browserType || 'Unknown',
+        cumulativeVisits,
+      ]);
+
+      for (const sRow of [sDaily, sWeekly, sMonthly]) {
+        sRow.totalVisits++;
+        sRow.uniqueSet.add(anonId);
+        if (existed && uRow.visitCount > 1) {
+          sRow.returningSet.add(anonId);
+        } else {
+          sRow.newSet.add(anonId);
+        }
+      }
+    } else if (ev.eventType === 'activity') {
+      const cat = ev.activityCategory || 'general';
+      const name = ev.activityName || 'กิจกรรมดูแลใจ';
+      const is21Done = cat === 'challenge_21_complete' ? 1 : 0;
+      const actKey = `${dKey}__${cat}__${name}`;
+      const existingAct = actAccMap.get(actKey);
+      if (existingAct) {
+        existingAct.count++;
+        existingAct.lastUpdated = stamp;
+      } else {
+        actAccMap.set(actKey, {
+          dateKey: dKey,
+          category: cat,
+          name,
+          count: 1,
+          lastUpdated: stamp,
+        });
+      }
+
+      for (const sRow of [sDaily, sWeekly, sMonthly]) {
+        sRow.activitiesCount++;
+        sRow.challenge21Completions += is21Done;
+      }
+    } else if (ev.eventType === 'game') {
+      const gKey = ev.gameKey || ev.gameName || 'unknown_game';
+      const gName = ev.gameName || 'เกมผ่อนคลาย';
+      const gCat = ev.gameCategory || 'Relaxing Game';
+      const existingGame = gameAccMap.get(gKey);
+      if (existingGame) {
+        existingGame.playCount++;
+        if (dKey >= existingGame.lastPlayedDate) {
+          existingGame.lastPlayedDate = dKey;
+        }
+        existingGame.lastUpdated = stamp;
+      } else {
+        gameAccMap.set(gKey, {
+          gameKey: gKey,
+          gameName: gName,
+          category: gCat,
+          playCount: 1,
+          lastPlayedDate: dKey,
+          lastUpdated: stamp,
+        });
+      }
+
+      for (const sRow of [sDaily, sWeekly, sMonthly]) {
+        sRow.gamesPlayed++;
+      }
+    }
+  }
+
+  let newUsersTotal = 0;
+  let returningUsersTotal = 0;
+  const userRows: SheetCell[][] = [
+    [
+      'Anon_Visitor_ID',
+      'First_Seen_Date',
+      'Last_Seen_Date',
+      'Last_Seen_Week',
+      'Last_Seen_Month',
+      'Visit_Count',
+      'User_Type',
+      'Last_Device',
+    ],
+  ];
+  userAccMap.forEach((u) => {
+    const visits = Math.max(1, u.visitCount);
+    const isReturning = u.firstSeenDate !== u.lastSeenDate || visits > 1;
+    if (isReturning) returningUsersTotal++;
+    else newUsersTotal++;
+    const userType = isReturning ? 'Returning' : 'New';
+    userRows.push([
+      u.anonId,
+      u.firstSeenDate,
+      u.lastSeenDate,
+      u.lastSeenWeek,
+      u.lastSeenMonth,
+      visits,
+      userType,
+      u.lastDevice,
+    ]);
+  });
+
+  const activityRows: SheetCell[][] = [
+    ['Date_Key', 'Activity_Category', 'Activity_Name', 'Event_Count', 'Last_Updated'],
+  ];
+  let totalActivitiesCount = 0;
+  let total21CompletionsCount = 0;
+  Array.from(actAccMap.values())
+    .sort((a, b) => (a.dateKey < b.dateKey ? 1 : a.dateKey > b.dateKey ? -1 : b.count - a.count))
+    .forEach((a) => {
+      totalActivitiesCount += a.count;
+      if (a.category === 'challenge_21_complete') total21CompletionsCount += a.count;
+      activityRows.push([a.dateKey, a.category, a.name, a.count, a.lastUpdated]);
+    });
+
+  const gameRows: SheetCell[][] = [
+    ['Game_Key', 'Game_Name', 'Category', 'Play_Count', 'Last_Played_Date', 'Last_Updated'],
+  ];
+  let totalGamesCount = 0;
+  Array.from(gameAccMap.values())
+    .sort((a, b) => b.playCount - a.playCount)
+    .forEach((g) => {
+      totalGamesCount += g.playCount;
+      gameRows.push([
+        g.gameKey,
+        g.gameName,
+        g.category,
+        g.playCount,
+        g.lastPlayedDate,
+        g.lastUpdated,
+      ]);
+    });
+
+  const nowClock = getBangkokClockParts();
+  const summaryRows: SheetCell[][] = [
+    [
+      'Period_Type',
+      'Period_Key',
+      'Total_Visits',
+      'Unique_Visitors',
+      'New_Users',
+      'Returning_Users',
+      'Activities_Count',
+      'Challenge_21_Completions',
+      'Games_Played',
+      'Updated_At',
+    ],
+    [
+      'All_Time (ภาพรวมทั้งหมด)',
+      'ALL',
+      cumulativeVisits,
+      userAccMap.size,
+      newUsersTotal,
+      returningUsersTotal,
+      totalActivitiesCount,
+      total21CompletionsCount,
+      totalGamesCount,
+      `${nowClock.dateKey} ${nowClock.timeTh}`,
+    ],
+  ];
+  const typeOrder: Record<string, number> = { Daily: 1, Weekly: 2, Monthly: 3 };
+  Array.from(sumAccMap.values())
+    .sort((a, b) => {
+      const td = (typeOrder[a.periodType] || 9) - (typeOrder[b.periodType] || 9);
+      if (td !== 0) return td;
+      return a.periodKey < b.periodKey ? -1 : a.periodKey > b.periodKey ? 1 : 0;
+    })
+    .forEach((s) => {
+      summaryRows.push([
+        s.periodType,
+        s.periodKey,
+        s.totalVisits,
+        s.uniqueSet.size,
+        s.newSet.size,
+        s.returningSet.size,
+        s.activitiesCount,
+        s.challenge21Completions,
+        s.gamesPlayed,
+        s.updatedAt,
+      ]);
+    });
+
+  return {
+    visitorRows,
+    userRows,
+    activityRows,
+    gameRows,
+    summaryRows,
+    counts: {
+      visitorCount: visitorRows.length - 1,
+      userCount: userRows.length - 1,
+      activityRowCount: activityRows.length - 1,
+      gameRowCount: gameRows.length - 1,
+      summaryRowCount: summaryRows.length - 1,
+    },
+  };
+}
+
+async function googleSheetsApiFetch<T>(
+  url: string,
+  accessToken: string,
+  init?: RequestInit
+): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+
+  if (res.status === 401) {
+    clearWorkspaceSheetsAccessToken();
+    throw new Error('WORKSPACE_TOKEN_EXPIRED');
+  }
+
+  if (!res.ok) {
+    let errDetail = '';
+    let errReason = '';
+    try {
+      const parsed = (await res.json()) as {
+        error?: {
+          message?: string;
+          status?: string;
+          errors?: { reason?: string; message?: string }[];
+          details?: { reason?: string }[];
+        };
+      };
+      errDetail = parsed?.error?.message || '';
+      errReason =
+        parsed?.error?.errors?.[0]?.reason ||
+        parsed?.error?.details?.[0]?.reason ||
+        parsed?.error?.status ||
+        '';
+    } catch {
+      // Ignore parse failure
+    }
+    if (res.status === 403) {
+      const combined = `${errDetail} ${errReason}`.toLowerCase();
+      if (
+        combined.includes('insufficient') ||
+        combined.includes('scope') ||
+        combined.includes('access_token_scope_insufficient')
+      ) {
+        clearWorkspaceSheetsAccessToken();
+        throw new Error('MISSING_SHEETS_SCOPE');
+      }
+      if (
+        combined.includes('has not been used in project') ||
+        combined.includes('is disabled') ||
+        combined.includes('accessnotconfigured')
+      ) {
+        throw new Error('SHEETS_API_DISABLED');
+      }
+      clearWorkspaceSheetsAccessToken();
+      throw new Error(
+        `บัญชี Google นี้ไม่มีสิทธิ์เข้าถึงหรือแก้ไขไฟล์ Google Sheets (${errDetail || 'HTTP 403'})`
+      );
+    }
+    if (res.status === 404) {
+      throw new Error('ไม่พบไฟล์ Google Sheets ที่อ้างอิง (อาจถูกลบหรือไม่มีสิทธิ์เข้าถึง)');
+    }
+    throw new Error(errDetail || `Google Sheets API Error (HTTP ${res.status})`);
+  }
+
+  return (await res.json()) as T;
+}
+
+function buildHeaderStyleRequests(sheetIds: number[]): Record<string, unknown>[] {
+  return sheetIds.map((sheetId) => ({
+    repeatCell: {
+      range: {
+        sheetId,
+        startRowIndex: 0,
+        endRowIndex: 1,
+      },
+      cell: {
+        userEnteredFormat: {
+          backgroundColor: { red: 0.863, green: 0.937, blue: 0.992 },
+          textFormat: {
+            bold: true,
+            foregroundColor: { red: 0.09, green: 0.137, blue: 0.231 },
+          },
+        },
+      },
+      fields: 'userEnteredFormat(backgroundColor,textFormat)',
+    },
+  }));
+}
+
+function buildAutoResizeRequests(sheetIds: number[]): Record<string, unknown>[] {
+  return sheetIds.map((sheetId) => ({
+    autoResizeDimensions: {
+      dimensions: {
+        sheetId,
+        dimension: 'COLUMNS',
+        startIndex: 0,
+        endIndex: 10,
+      },
+    },
+  }));
+}
+
+export async function createMasterAnalyticsSpreadsheet(
+  accessToken: string,
+  events: AnonStatsEventRecord[],
+  customTitle = 'Buddy Heal Jai — Analytics Stats (5 Sheets)'
+): Promise<{
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  title: string;
+  updatedRows: number;
+}> {
+  const created = await googleSheetsApiFetch<{
+    spreadsheetId: string;
+    spreadsheetUrl: string;
+    properties?: { title?: string };
+    sheets?: { properties?: { sheetId?: number; title?: string } }[];
+  }>('https://sheets.googleapis.com/v4/spreadsheets', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: {
+        title: customTitle,
+        locale: 'th_TH',
+        timeZone: 'Asia/Bangkok',
+      },
+      sheets: SHEET_TABS_ORDER.map((tabTitle) => ({
+        properties: {
+          title: tabTitle,
+          gridProperties: { frozenRowCount: 1 },
+        },
+      })),
+    }),
+  });
+
+  const spreadsheetId = created.spreadsheetId;
+  const spreadsheetUrl =
+    created.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`;
+  const title = created.properties?.title || customTitle;
+  const sheetIds = (created.sheets || [])
+    .map((s) => s.properties?.sheetId)
+    .filter((id): id is number => typeof id === 'number');
+
+  if (sheetIds.length > 0) {
+    await googleSheetsApiFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: buildHeaderStyleRequests(sheetIds),
+        }),
+      }
+    ).catch(() => {});
+  }
+
+  const built = buildFiveSheetValuesFromAnonEvents(events);
+
+  await googleSheetsApiFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          { range: 'Daily_Summary!A1', values: built.summaryRows },
+          { range: 'Visitor_Stats!A1', values: built.visitorRows },
+          { range: 'User_Stats!A1', values: built.userRows },
+          { range: 'Activity_Stats!A1', values: built.activityRows },
+          { range: 'Game_Stats!A1', values: built.gameRows },
+        ],
+      }),
+    }
+  );
+
+  if (sheetIds.length > 0) {
+    await googleSheetsApiFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: buildAutoResizeRequests(sheetIds),
+        }),
+      }
+    ).catch(() => {});
+  }
+
+  return {
+    spreadsheetId,
+    spreadsheetUrl,
+    title,
+    updatedRows:
+      built.counts.visitorCount +
+      built.counts.userCount +
+      built.counts.activityRowCount +
+      built.counts.gameRowCount +
+      built.counts.summaryRowCount,
+  };
+}
+
+export async function updateExistingAnalyticsSpreadsheet(
+  accessToken: string,
+  spreadsheetId: string,
+  events: AnonStatsEventRecord[]
+): Promise<{
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  title: string;
+  updatedRows: number;
+}> {
+  const meta = await googleSheetsApiFetch<{
+    spreadsheetId: string;
+    spreadsheetUrl?: string;
+    properties?: { title?: string };
+    sheets?: { properties?: { sheetId?: number; title?: string } }[];
+  }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=spreadsheetId,spreadsheetUrl,properties.title,sheets(properties(sheetId,title))`,
+    accessToken,
+    { method: 'GET' }
+  );
+
+  const existingTitles = new Set(
+    (meta.sheets || []).map((s) => s.properties?.title || '').filter(Boolean)
+  );
+  const missingTabs = SHEET_TABS_ORDER.filter((t) => !existingTitles.has(t));
+
+  if (missingTabs.length > 0) {
+    const addRes = await googleSheetsApiFetch<{
+      replies?: { addSheet?: { properties?: { sheetId?: number } } }[];
+    }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: missingTabs.map((t) => ({
+            addSheet: {
+              properties: {
+                title: t,
+                gridProperties: { frozenRowCount: 1 },
+              },
+            },
+          })),
+        }),
+      }
+    );
+
+    const addedIds = (addRes.replies || [])
+      .map((r) => r.addSheet?.properties?.sheetId)
+      .filter((id): id is number => typeof id === 'number');
+    if (addedIds.length > 0) {
+      await googleSheetsApiFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+        accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({ requests: buildHeaderStyleRequests(addedIds) }),
+        }
+      ).catch(() => {});
+    }
+  }
+
+  await googleSheetsApiFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ranges: SHEET_TABS_ORDER.map((t) => `${t}!A:Z`),
+      }),
+    }
+  );
+
+  const built = buildFiveSheetValuesFromAnonEvents(events);
+
+  await googleSheetsApiFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: [
+          { range: 'Daily_Summary!A1', values: built.summaryRows },
+          { range: 'Visitor_Stats!A1', values: built.visitorRows },
+          { range: 'User_Stats!A1', values: built.userRows },
+          { range: 'Activity_Stats!A1', values: built.activityRows },
+          { range: 'Game_Stats!A1', values: built.gameRows },
+        ],
+      }),
+    }
+  );
+
+  const allSheetIds = (meta.sheets || [])
+    .map((s) => s.properties?.sheetId)
+    .filter((id): id is number => typeof id === 'number');
+  if (allSheetIds.length > 0) {
+    await googleSheetsApiFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({ requests: buildAutoResizeRequests(allSheetIds) }),
+      }
+    ).catch(() => {});
+  }
+
+  return {
+    spreadsheetId,
+    spreadsheetUrl:
+      meta.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+    title: meta.properties?.title || 'Buddy Heal Jai Analytics',
+    updatedRows:
+      built.counts.visitorCount +
+      built.counts.userCount +
+      built.counts.activityRowCount +
+      built.counts.gameRowCount +
+      built.counts.summaryRowCount,
+  };
 }

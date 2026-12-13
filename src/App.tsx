@@ -34,9 +34,9 @@ import {
   verifyPasswordResetCodeFirebase,
 } from './services/firebase';
 import {
-  clearSheetsAccessToken,
-  hydrateServerWebhookIfAdmin,
-  scheduleRealtimeSheetsSync,
+  trackActivityEvent,
+  trackGameEvent,
+  trackPageVisit,
 } from './services/googleSheets';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
@@ -84,6 +84,7 @@ import {
   normalizeWeeklyQuestWeeks,
 } from './utils/helpers';
 import { classifyStressTier, STRESS_TIER_META } from './utils/stressSegmentation';
+import { AdminSheetsView } from './views/AdminSheetsView';
 import { AssessmentView } from './views/AssessmentView';
 import { GamesView } from './views/GamesView';
 import { HealingView } from './views/HealingView';
@@ -101,6 +102,26 @@ function readGuestEntryDate(): string {
   } catch {
     return '';
   }
+}
+
+function isAdminBackofficeUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const pathname = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const hash = window.location.hash.toLowerCase();
+  return (
+    pathname === '/admin' ||
+    pathname === '/admin-portal' ||
+    pathname === '/admin-sheets' ||
+    pathname.endsWith('/admin.html') ||
+    params.get('page') === 'admin' ||
+    params.get('page') === 'admin-portal' ||
+    params.get('admin') === '1' ||
+    hash === '#/admin' ||
+    hash === '#admin' ||
+    hash === '#/admin-portal' ||
+    hash === '#/admin-sheets'
+  );
 }
 
 
@@ -182,6 +203,7 @@ function applyAuto21DayProgress(
 }
 
 export default function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => isAdminBackofficeUrl());
   const [appState, setAppState] = useState<AppState>(() => loadLocalStateImmediate());
   const [currentDayKey, setCurrentDayKey] = useState<string>(() => getLocalDateKey());
   const [currentView, setCurrentView] = useState<ViewName>('home');
@@ -394,6 +416,12 @@ export default function App() {
     };
   }, [syncWithFirebaseUser]);
 
+  useEffect(() => {
+    if (!isAdminRoute) {
+      void trackPageVisit('/');
+    }
+  }, [isAdminRoute]);
+
   const navigate = useCallback(
     (view: ViewName) => {
       const cur = appStateRef.current;
@@ -483,6 +511,10 @@ export default function App() {
         await addMoodToCloud(uid, entry);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      void trackActivityEvent('mood_checkin', 'เช็กอินอารมณ์ประจำวัน');
+      if (dayInfoToSync) {
+        void trackActivityEvent('challenge_21day', 'บันทึกภารกิจ 21 วันอัตโนมัติ');
+      }
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -506,6 +538,7 @@ export default function App() {
           timestamp: Date.now(),
         });
       });
+      void trackActivityEvent('research_assessment', 'ทำแบบประเมินตามเกณฑ์งานวิจัย');
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -518,6 +551,8 @@ export default function App() {
       extra?: { proudText?: string; selfCare?: string }
     ) => {
       let dayInfoToSync: ChallengeDayInfo | null = null;
+      let justUnlocked = false;
+      let weeklyProgressed = false;
       let firstTime = false;
 
       const next = commitLocalState((prev) => {
@@ -527,10 +562,13 @@ export default function App() {
           ? prev.mindQuest.completedGames
           : [...prev.mindQuest.completedGames, gameNum].sort((a, b) => a - b);
 
+        const prevWeeksLen = normalizeWeeklyQuestWeeks(prev.challenge21.weeklyQuestWeeks).length;
         const auto = applyAuto21DayProgress(prev, reason || `Mind Quest เกมที่ ${gameNum}`, {
           markWeeklyQuest: true,
         });
         dayInfoToSync = auto.recordedDayInfo;
+        justUnlocked = auto.justUnlockedCert;
+        weeklyProgressed = auto.nextChallenge21.weeklyQuestWeeks.length > prevWeeksLen;
 
         return {
           ...prev,
@@ -558,6 +596,16 @@ export default function App() {
         await ensureCloudUserProfile(uid, next);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      void trackGameEvent(`mindquest_${gameNum}`, `Mind Quest เกมที่ ${gameNum}`, 'Mind Quest');
+      if (weeklyProgressed) {
+        void trackActivityEvent('weekly_quest', 'ผ่านภารกิจ Mind Quest รายสัปดาห์');
+      }
+      if (dayInfoToSync) {
+        void trackActivityEvent('challenge_21day', 'บันทึกภารกิจ 21 วันอัตโนมัติ');
+      }
+      if (justUnlocked) {
+        void trackActivityEvent('challenge_21_complete', 'สำเร็จภารกิจครบ 21 วัน');
+      }
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -705,6 +753,12 @@ export default function App() {
         await ensureCloudUserProfile(uid, next);
         await saveChallengeDayToCloud(uid, dayInfo);
       });
+      if (newlyCompleted) {
+        void trackActivityEvent('challenge_21day', 'บันทึกภารกิจ 21 วัน (ด้วยตนเอง)');
+        if (is21DayCycleComplete(next.challenge21)) {
+          void trackActivityEvent('challenge_21_complete', 'สำเร็จภารกิจครบ 21 วัน');
+        }
+      }
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -814,6 +868,17 @@ export default function App() {
         await ensureCloudUserProfile(uid, next);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      const gameKey = activityLabel.includes('ฟองสบู่')
+        ? 'relax_bubble'
+        : activityLabel.includes('จับคู่')
+          ? 'relax_memory'
+          : activityLabel.includes('หัวใจ')
+            ? 'relax_catch'
+            : 'relax_quiz';
+      void trackGameEvent(gameKey, activityLabel || 'เกมผ่อนคลาย', 'Relaxing Game');
+      if (dayInfoToSync) {
+        void trackActivityEvent('challenge_21day', 'บันทึกภารกิจ 21 วันอัตโนมัติ');
+      }
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -841,6 +906,10 @@ export default function App() {
         await ensureCloudUserProfile(uid, next);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      void trackActivityEvent('healing_activity', activityLabel || 'กิจกรรมมุมฮีลใจ');
+      if (dayInfoToSync) {
+        void trackActivityEvent('challenge_21day', 'บันทึกภารกิจ 21 วันอัตโนมัติ');
+      }
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -855,6 +924,7 @@ export default function App() {
         await ensureCloudUserProfile(uid, next);
         await addAffirmationToCloud(uid, item);
       });
+      void trackActivityEvent('affirmation', 'บันทึกการ์ดให้กำลังใจ');
     },
     [commitLocalState, syncCloudSafe]
   );
@@ -882,6 +952,7 @@ export default function App() {
         await addJournalToCloud(uid, entry);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      void trackActivityEvent('journal', 'บันทึกไดอารี่ใจ');
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -975,6 +1046,11 @@ export default function App() {
         await addStressLogToCloud(uid, record);
         if (dayInfoToSync) await saveChallengeDayToCloud(uid, dayInfoToSync);
       });
+      // Only log anonymous completion event count (never scores, answers, or user identity)
+      void trackActivityEvent(
+        phase === 'pre' ? 'pre_test' : 'post_test',
+        phase === 'pre' ? 'ทำแบบประเมิน Pre-test สำเร็จ' : 'ทำแบบประเมิน Post-test สำเร็จ'
+      );
     },
     [commitLocalState, showToast, syncCloudSafe]
   );
@@ -1012,7 +1088,6 @@ export default function App() {
         saveLocalAccounts(accounts);
       }
     }
-    clearSheetsAccessToken();
     clearSessionMarker();
     clearLocalCurrentState();
     try {
@@ -1629,7 +1704,6 @@ export default function App() {
     } catch {
       // Ignore Firebase signout error
     }
-    clearSheetsAccessToken();
     clearSessionMarker();
     clearLocalCurrentState();
     try {
@@ -1661,6 +1735,46 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const syncAdminRoute = () => {
+      setIsAdminRoute(isAdminBackofficeUrl());
+    };
+    window.addEventListener('popstate', syncAdminRoute);
+    window.addEventListener('hashchange', syncAdminRoute);
+    return () => {
+      window.removeEventListener('popstate', syncAdminRoute);
+      window.removeEventListener('hashchange', syncAdminRoute);
+    };
+  }, []);
+
+  const handleExitAdmin = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('page');
+      url.searchParams.delete('admin');
+      const lowerPath = url.pathname.toLowerCase();
+      if (
+        lowerPath === '/admin' ||
+        lowerPath === '/admin/' ||
+        lowerPath === '/admin-portal' ||
+        lowerPath === '/admin-portal/' ||
+        lowerPath === '/admin-sheets' ||
+        lowerPath === '/admin-sheets/'
+      ) {
+        url.pathname = '/';
+      }
+      if (
+        url.hash.toLowerCase().startsWith('#/admin') ||
+        url.hash.toLowerCase() === '#admin'
+      ) {
+        url.hash = '';
+      }
+      window.history.replaceState({}, '', url.toString());
+    }
+    setIsAdminRoute(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
   const isGuestActiveToday = guestEntryDate === currentDayKey;
   const isEntryAuthLocked =
     !appState.student.loggedIn && !isGuestActiveToday;
@@ -1672,6 +1786,22 @@ export default function App() {
     : isDailyPreTestLocked
       ? 'pretest'
       : null;
+
+  if (isAdminRoute) {
+    return (
+      <>
+        <AdminSheetsView
+          onExitAdmin={handleExitAdmin}
+          onToast={showToast}
+        />
+        <Toast
+          visible={toastState.visible}
+          emoji={toastState.emoji}
+          text={toastState.text}
+        />
+      </>
+    );
+  }
 
   return (
     <div className="bg-pastel-canvas text-ink min-h-screen w-full max-w-full min-w-0 overflow-x-hidden flex flex-col">

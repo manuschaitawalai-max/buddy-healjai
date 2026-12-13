@@ -413,100 +413,142 @@
       },
       "required": ["ownerId", "testerRole", "usabilityScore", "issueType", "comment", "deviceInfo", "timestamp", "createdAt"]
     },
-    "AdminSheetConfig": {
-      "title": "AdminSheetConfig",
-      "description": "Stores the linked Google Sheets spreadsheet URL and metadata for admin stats synchronization.",
+    "AnalyticsConfig": {
+      "title": "AnalyticsConfig",
+      "description": "Public non-secret Google Apps Script Web App endpoint and Google Sheet link for anonymous statistics.",
       "type": "object",
       "properties": {
-        "ownerId": {
+        "appsScriptUrl": {
           "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "maxLength": 300,
+          "pattern": "^(|https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec)$"
         },
-        "sheetId": {
+        "spreadsheetId": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 120
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
-        "sheetUrl": {
+        "spreadsheetUrl": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 300
         },
-        "sheetTitle": {
+        "spreadsheetTitle": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 160
-        },
-        "lastExportedAt": {
-          "type": "number"
-        },
-        "totalUsersExported": {
-          "type": "number"
-        },
-        "realtimeWebhookUrl": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "realtimeEnabled": {
-          "type": "boolean"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["ownerId", "sheetId", "sheetUrl", "sheetTitle", "lastExportedAt", "totalUsersExported", "updatedAt"]
-    },
-    "SharedAdminSheetConfig": {
-      "title": "SharedAdminSheetConfig",
-      "description": "Shared Google Sheets URL and real-time sync configuration accessible to any verified Google admin.",
-      "type": "object",
-      "properties": {
-        "ownerId": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "updatedByEmail": {
           "type": "string",
           "minLength": 1,
           "maxLength": 120
         },
-        "sheetId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "sheetUrl": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 300
-        },
-        "sheetTitle": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 160
-        },
-        "lastExportedAt": {
-          "type": "number"
-        },
-        "totalUsersExported": {
-          "type": "number"
-        },
-        "realtimeWebhookUrl": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "realtimeEnabled": {
-          "type": "boolean"
-        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
       },
-      "required": ["ownerId", "updatedByEmail", "sheetId", "sheetUrl", "sheetTitle", "lastExportedAt", "totalUsersExported", "updatedAt"]
+      "required": ["appsScriptUrl", "updatedByEmail", "updatedAt"]
+    },
+    "AdminEmailEntry": {
+      "title": "AdminEmailEntry",
+      "description": "Allowlisted admin email document keyed by normalized alphanumeric email ID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 120
+        },
+        "addedBy": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 120
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "addedBy", "active", "createdAt"]
+    },
+    "AnonStatsEvent": {
+      "title": "AnonStatsEvent",
+      "description": "Strictly non-PII anonymous usage telemetry event queued for Google Sheets synchronization.",
+      "type": "object",
+      "properties": {
+        "anonId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["visit", "activity", "game"]
+        },
+        "dateKey": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 16
+        },
+        "weekKey": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 16
+        },
+        "monthKey": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12
+        },
+        "timeTh": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "pagePath": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "deviceType": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "browserType": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "activityCategory": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "activityName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "gameKey": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "gameName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "gameCategory": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "syncedToSheets": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["anonId", "eventType", "dateKey", "weekKey", "monthKey", "timeTh", "syncedToSheets", "createdAt"]
     }
   },
   "firestore": {
@@ -546,13 +588,17 @@
       "schema": { "$ref": "#/entities/TestFeedbackEntry" },
       "description": "User acceptance testing (UAT) & bug reports."
     },
-    "/adminSettings/{userId}": {
-      "schema": { "$ref": "#/entities/AdminSheetConfig" },
-      "description": "Admin-only saved Google Sheets spreadsheet link and export metadata."
+    "/analyticsConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AnalyticsConfig" },
+      "description": "Public non-secret Apps Script webhook URL and Google Sheet reference; writable strictly by verified admins."
     },
-    "/adminSettingsShared/{configId}": {
-      "schema": { "$ref": "#/entities/SharedAdminSheetConfig" },
-      "description": "Shared Google Sheets link and export metadata accessible to all verified Google admins."
+    "/adminEmails/{emailDocId}": {
+      "schema": { "$ref": "#/entities/AdminEmailEntry" },
+      "description": "Additional admin emails invited by verified admins."
+    },
+    "/anonStatsEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/AnonStatsEvent" },
+      "description": "Strictly non-PII anonymous usage telemetry events queued for Google Sheets sync; readable only by verified admins."
     }
   }
 }

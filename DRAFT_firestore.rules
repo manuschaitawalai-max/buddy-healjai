@@ -22,12 +22,20 @@ service cloud.firestore {
       );
     }
 
-    function isAdmin() {
+    function isPrimaryAdmin() {
       return request.auth != null &&
         request.auth.token.email_verified == true &&
-        request.auth.token.firebase.sign_in_provider == 'google.com' &&
+        request.auth.token.email == '15032549molly@gmail.com';
+    }
+
+    function isAdmin() {
+      return isPrimaryAdmin() || (
+        request.auth != null &&
+        request.auth.token.email_verified == true &&
         request.auth.token.email is string &&
-        request.auth.token.email.size() > 0;
+        request.auth.token.email.size() > 0 &&
+        exists(/databases/$(database)/documents/adminEmails/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_')))
+      );
     }
 
     function isValidId(id) {
@@ -229,22 +237,62 @@ service cloud.firestore {
         data.createdAt == request.time;
     }
 
-    function isValidAdminSheetConfig(data, userId) {
-      return data.keys().hasAll(['ownerId', 'sheetId', 'sheetUrl', 'sheetTitle', 'lastExportedAt', 'totalUsersExported', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'ownerId', 'sheetId', 'sheetUrl', 'sheetTitle', 'lastExportedAt', 'totalUsersExported', 'updatedAt',
-          'realtimeWebhookUrl', 'realtimeEnabled'
-        ]) &&
-        data.ownerId == userId &&
-        isValidId(data.ownerId) &&
-        isValidBoundedString(data.sheetId, 1, 120) &&
-        isValidBoundedString(data.sheetUrl, 1, 300) &&
-        isValidBoundedString(data.sheetTitle, 1, 160) &&
-        data.lastExportedAt is number && data.lastExportedAt >= 0 &&
-        data.totalUsersExported is number && data.totalUsersExported >= 0 && data.totalUsersExported <= 10000 &&
-        (!('realtimeWebhookUrl' in data) || isValidBoundedString(data.realtimeWebhookUrl, 0, 300)) &&
-        (!('realtimeEnabled' in data) || data.realtimeEnabled is bool) &&
+    function isValidAnalyticsConfig(data) {
+      return data.keys().hasAll(['appsScriptUrl', 'updatedByEmail', 'updatedAt']) &&
+        data.keys().hasOnly(['appsScriptUrl', 'spreadsheetId', 'spreadsheetUrl', 'spreadsheetTitle', 'updatedByEmail', 'updatedAt']) &&
+        data.appsScriptUrl is string &&
+        data.appsScriptUrl.size() <= 300 &&
+        (data.appsScriptUrl == '' || data.appsScriptUrl.matches('^https://script\\.google\\.com/macros/s/[a-zA-Z0-9_\\-]+/exec$')) &&
+        (!('spreadsheetId' in data) || (
+          data.spreadsheetId is string &&
+          data.spreadsheetId.size() <= 120 &&
+          data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]*$')
+        )) &&
+        (!('spreadsheetUrl' in data) || (
+          data.spreadsheetUrl is string &&
+          data.spreadsheetUrl.size() <= 300 &&
+          (data.spreadsheetUrl == '' || data.spreadsheetUrl.matches('^https://docs\\.google\\.com/spreadsheets/d/[a-zA-Z0-9_\\-]+.*$'))
+        )) &&
+        (data.appsScriptUrl.size() > 0 || ('spreadsheetUrl' in data && data.spreadsheetUrl.size() > 0)) &&
+        (!('spreadsheetTitle' in data) || isValidBoundedString(data.spreadsheetTitle, 0, 160)) &&
+        isValidBoundedString(data.updatedByEmail, 1, 120) &&
         data.updatedAt == request.time;
+    }
+
+    function isValidAdminEmailEntry(data, emailDocId) {
+      return data.keys().hasAll(['email', 'addedBy', 'active', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'addedBy', 'active', 'createdAt']) &&
+        isValidBoundedString(data.email, 5, 120) &&
+        emailDocId == data.email.lower().replace('[^a-z0-9]', '_') &&
+        isValidBoundedString(data.addedBy, 5, 120) &&
+        data.active is bool &&
+        data.createdAt == request.time;
+    }
+
+    function isValidAnonStatsEvent(data) {
+      return data.keys().hasAll(['anonId', 'eventType', 'dateKey', 'weekKey', 'monthKey', 'timeTh', 'syncedToSheets', 'createdAt']) &&
+        data.keys().hasOnly([
+          'anonId', 'eventType', 'dateKey', 'weekKey', 'monthKey', 'timeTh',
+          'pagePath', 'deviceType', 'browserType', 'activityCategory', 'activityName',
+          'gameKey', 'gameName', 'gameCategory', 'syncedToSheets', 'createdAt'
+        ]) &&
+        isValidId(data.anonId) &&
+        data.anonId.size() >= 4 && data.anonId.size() <= 64 &&
+        data.eventType in ['visit', 'activity', 'game'] &&
+        isValidBoundedString(data.dateKey, 8, 16) &&
+        isValidBoundedString(data.weekKey, 6, 16) &&
+        isValidBoundedString(data.monthKey, 6, 12) &&
+        isValidBoundedString(data.timeTh, 4, 16) &&
+        (!('pagePath' in data) || isValidBoundedString(data.pagePath, 0, 120)) &&
+        (!('deviceType' in data) || isValidBoundedString(data.deviceType, 0, 40)) &&
+        (!('browserType' in data) || isValidBoundedString(data.browserType, 0, 40)) &&
+        (!('activityCategory' in data) || isValidBoundedString(data.activityCategory, 0, 60)) &&
+        (!('activityName' in data) || isValidBoundedString(data.activityName, 0, 120)) &&
+        (!('gameKey' in data) || isValidBoundedString(data.gameKey, 0, 60)) &&
+        (!('gameName' in data) || isValidBoundedString(data.gameName, 0, 120)) &&
+        (!('gameCategory' in data) || isValidBoundedString(data.gameCategory, 0, 60)) &&
+        data.syncedToSheets == false &&
+        data.createdAt == request.time;
     }
 
     // Connection validation probe path (denied cleanly, verifies server reachability)
@@ -252,25 +300,52 @@ service cloud.firestore {
       allow get: if false;
     }
 
-    // Admin Google Sheets Sync Metadata (strictly verified admin only)
-    match /adminSettings/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId) && isAdmin();
+    // Public non-secret Apps Script Web App URL & Sheet link for anonymous telemetry; Admin-only writes
+    match /analyticsConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'public';
       allow list: if false;
-      allow create: if isValidId(userId) && isOwner(userId) && isAdmin() && isValidAdminSheetConfig(incoming(), userId);
-      allow update: if isValidId(userId) && isOwner(userId) && isAdmin() &&
-        isValidAdminSheetConfig(incoming(), userId) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'sheetId', 'sheetUrl', 'sheetTitle', 'lastExportedAt', 'totalUsersExported',
-          'realtimeWebhookUrl', 'realtimeEnabled', 'updatedAt'
-        ]);
-      allow delete: if isValidId(userId) && isOwner(userId) && isAdmin();
+      allow create, update: if isValidId(configId) &&
+        configId == 'public' &&
+        isAdmin() &&
+        isValidAnalyticsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(configId) && configId == 'public' && isAdmin();
     }
 
-    // User Profiles (Owner-only writes; Owner + verified Admin read for research Sheets export)
-    match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    // Admin Allowlist (Primary admin + invited admins)
+    match /adminEmails/{emailDocId} {
+      allow get: if isValidId(emailDocId) && (
+        isPrimaryAdmin() ||
+        (request.auth != null &&
+         request.auth.token.email_verified == true &&
+         request.auth.token.email is string &&
+         emailDocId == request.auth.token.email.lower().replace('[^a-z0-9]', '_'))
+      );
+      allow list: if isAdmin() && resource.data.active == true;
+      allow create: if isValidId(emailDocId) &&
+        isAdmin() &&
+        isValidAdminEmailEntry(incoming(), emailDocId) &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(emailDocId) && isAdmin();
+    }
+
+    // Non-PII anonymous telemetry event buffer; admin-only reads & sync updates
+    match /anonStatsEvents/{eventId} {
+      allow get: if isValidId(eventId) && isAdmin();
       allow list: if isAdmin();
+      allow create: if isValidId(eventId) && isValidAnonStatsEvent(incoming());
+      allow update: if isValidId(eventId) &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['syncedToSheets']) &&
+        incoming().syncedToSheets is bool;
+      allow delete: if isValidId(eventId) && isAdmin();
+    }
+
+    // User Profiles & Subcollections (Strictly Owner-Only — Zero Cross-User PII Access)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
       allow create: if isValidId(userId) &&
         isOwner(userId) &&
         isValidUserProfile(incoming(), userId) &&
@@ -302,8 +377,8 @@ service cloud.firestore {
 
       // Subcollection: Mood Entries
       match /moods/{moodId} {
-        allow get: if isValidId(userId) && isValidId(moodId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(moodId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(moodId) && isOwner(userId) &&
           isValidMoodEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
@@ -312,8 +387,8 @@ service cloud.firestore {
 
       // Subcollection: 21-Day Challenge Days
       match /challengeDays/{dayId} {
-        allow get: if isValidId(userId) && isValidId(dayId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(dayId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(dayId) && isOwner(userId) &&
           isValidChallengeDay(incoming(), userId) && parentUserExists(userId);
         allow update: if isValidId(userId) && isValidId(dayId) && isOwner(userId) &&
@@ -326,8 +401,8 @@ service cloud.firestore {
 
       // Subcollection: Private Safe-Space Journals
       match /journals/{journalId} {
-        allow get: if isValidId(userId) && isValidId(journalId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(journalId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(journalId) && isOwner(userId) &&
           isValidJournalEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
@@ -336,8 +411,8 @@ service cloud.firestore {
 
       // Subcollection: Favorite Affirmation Cards
       match /affirmations/{affirmationId} {
-        allow get: if isValidId(userId) && isValidId(affirmationId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(affirmationId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(affirmationId) && isOwner(userId) &&
           isValidAffirmationEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
@@ -346,8 +421,8 @@ service cloud.firestore {
 
       // Subcollection: Counseling & Advisor Referrals
       match /referrals/{referralId} {
-        allow get: if isValidId(userId) && isValidId(referralId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(referralId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(referralId) && isOwner(userId) &&
           isValidReferralEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
@@ -356,8 +431,8 @@ service cloud.firestore {
 
       // Subcollection: Research & Stress Assessments
       match /assessments/{assessmentId} {
-        allow get: if isValidId(userId) && isValidId(assessmentId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(assessmentId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(assessmentId) && isOwner(userId) &&
           isValidAssessmentEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if isValidId(userId) && isValidId(assessmentId) && isOwner(userId) &&
@@ -370,8 +445,8 @@ service cloud.firestore {
 
       // Subcollection: Stress Pre/Post Chronological Logs
       match /stressLogs/{logId} {
-        allow get: if isValidId(userId) && isValidId(logId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(logId) && isOwner(userId) &&
           isValidStressLogEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
@@ -380,8 +455,8 @@ service cloud.firestore {
 
       // Subcollection: User Acceptance Testing & Bug Reports
       match /testFeedbacks/{feedbackId} {
-        allow get: if isValidId(userId) && isValidId(feedbackId) && (isOwner(userId) || isAdmin());
-        allow list: if (isOwner(userId) && existing().ownerId == request.auth.uid) || isAdmin();
+        allow get: if isValidId(userId) && isValidId(feedbackId) && isOwner(userId);
+        allow list: if isOwner(userId);
         allow create: if isValidId(userId) && isValidId(feedbackId) && isOwner(userId) &&
           isValidTestFeedbackEntry(incoming(), userId) && parentUserExists(userId);
         allow update: if false;
